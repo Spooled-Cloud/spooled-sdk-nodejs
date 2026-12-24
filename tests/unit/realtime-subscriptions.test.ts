@@ -430,25 +430,30 @@ describe("the WebSocket class", () => {
     "is that of the runtime, which takes the way of the program's `fetch`",
     async () => {
       const holder = globalThis as unknown as Record<symbol, any>;
-      const key = [2, 1]
+      // Which of the two the runtime reads depends on its version; some set both.
+      const before = [1, 2]
         .map((version) => Symbol.for(`undici.globalDispatcher.${version}`))
-        .find((symbol) => holder[symbol])!;
-      const before = holder[key];
+        .filter((symbol) => holder[symbol])
+        .map((symbol) => [symbol, holder[symbol]] as const);
       // Like undici's `new Agent({ connect })` with certificates of its own.
       class Agent {
+        own: any;
+        constructor(own: any) {
+          this.own = own;
+        }
         dispatch(options: object, handler: unknown) {
           const origin = server.options.baseUrl;
-          return before.dispatch({ ...options, origin }, handler);
+          return this.own.dispatch({ ...options, origin }, handler);
         }
       }
-      holder[key] = new Agent();
+      for (const [symbol, own] of before) holder[symbol] = new Agent(own);
       try {
         make({ type: "websocket" });
         (realtime as any).client.options.wsUrl = "ws://no-such-host.invalid";
         await realtime.connect();
         expect(server.openSockets).toHaveLength(1);
       } finally {
-        holder[key] = before;
+        for (const [symbol, own] of before) holder[symbol] = own;
       }
     },
   );
