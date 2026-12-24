@@ -4,6 +4,8 @@
  * Provides a hierarchy of error types for the Spooled SDK.
  */
 
+import { isApiAnswer, markForeign } from "./utils/api-answer.js";
+
 /** Error response body from the API */
 export interface ApiErrorBody {
   code: string;
@@ -280,19 +282,25 @@ export class RateLimitError extends SpooledError {
  * Thrown when the server encounters an error
  */
 export class ServerError extends SpooledError {
+  /** Seconds to wait before retrying (`Retry-After`), when the server sent it */
+  readonly retryAfter?: number;
+
   constructor(
     message: string = "Server error",
     statusCode: number = 500,
     code: string = "SERVER_ERROR",
     details?: Record<string, unknown>,
     requestId?: string,
+    retryAfter?: number,
   ) {
     super(message, statusCode, code, details, requestId);
     this.name = "ServerError";
+    this.retryAfter = retryAfter;
   }
 
+  /** All but 501 (Not Implemented): the next answer would be the same. */
   override isRetryable(): boolean {
-    return true;
+    return this.statusCode !== 501;
   }
 }
 
@@ -367,6 +375,66 @@ export class UnsupportedOperationError extends SpooledError {
   }
 }
 
+/** Names the error class a prototype belongs to; the same in every bundle. */
+const ERROR_CLASS = Symbol.for("@spooled/sdk/error-class");
+
+function errorClassOf(prototype: object): string | undefined {
+  return Object.prototype.hasOwnProperty.call(prototype, ERROR_CLASS)
+    ? (prototype as { [ERROR_CLASS]?: string })[ERROR_CLASS]
+    : undefined;
+}
+
+/**
+ * Make `instanceof` work across the bundles of this package.
+ *
+ * `@spooled/sdk` and `@spooled/sdk/worker`, each as ESM and as CommonJS, carry
+ * their own copy of the classes above, so an error thrown by the client of one
+ * bundle was not an instance of the class in another. Every prototype gets a
+ * name that all copies share, and `instanceof` compares names when the ordinary
+ * check fails. Only the classes listed here have a name of their own: a class
+ * that extends one of them is matched by identity, as usual.
+ */
+for (const [name, errorClass] of Object.entries({
+  SpooledError,
+  AuthenticationError,
+  AuthorizationError,
+  NotFoundError,
+  ConflictError,
+  ValidationError,
+  PayloadTooLargeError,
+  RateLimitError,
+  ServerError,
+  NetworkError,
+  TimeoutError,
+  CircuitBreakerOpenError,
+  UnsupportedOperationError,
+})) {
+  Object.defineProperty(errorClass.prototype, ERROR_CLASS, { value: name });
+}
+
+Object.defineProperty(SpooledError, Symbol.hasInstance, {
+  // Inherited by every subclass; `this` is the class right of `instanceof`.
+  value(this: typeof SpooledError, value: unknown): boolean {
+    if (Function.prototype[Symbol.hasInstance].call(this, value)) {
+      return true;
+    }
+    const wanted = errorClassOf(this.prototype);
+    if (wanted === undefined || typeof value !== "object" || value === null) {
+      return false;
+    }
+    for (
+      let prototype: object | null = Object.getPrototypeOf(value);
+      prototype !== null;
+      prototype = Object.getPrototypeOf(prototype)
+    ) {
+      if (errorClassOf(prototype) === wanted) {
+        return true;
+      }
+    }
+    return false;
+  },
+});
+
 /**
  * Parse rate limit headers from a Response
  */
@@ -428,13 +496,15 @@ const MAX_RAW_ERROR_BODY_CHARS = 500;
  */
 async function parseErrorBody(
   response: Response,
-): Promise<ApiErrorBody | null> {
+  readBody: () => Promise<string>,
+): Promise<(ApiErrorBody & { json?: unknown }) | null> {
   const contentType = response.headers.get("Content-Type") || "";
 
   let raw: string;
   try {
-    raw = await response.text();
+    raw = await readBody();
   } catch {
+    // The status alone still says what kind of error this is.
     return null;
   }
 
@@ -449,9 +519,13 @@ async function parseErrorBody(
           ((body.message as string) ?? (body.error as string)) ||
           response.statusText;
         return {
-          code: (body.code as string) || "UNKNOWN_ERROR",
+          code:
+            typeof body.code === "string" && body.code
+              ? body.code
+              : "UNKNOWN_ERROR",
           message,
           details: body.details as Record<string, unknown> | undefined,
+          json: body,
         };
       }
     } catch {
@@ -475,13 +549,27 @@ async function parseErrorBody(
 
 /**
  * Create an appropriate error from an HTTP response
+ *
+ * @param response - The response with an error status
+ * @param readBody - Reads the body; pass one that is bounded in time to keep a
+ *   body that never ends from blocking the caller
  */
 export async function createErrorFromResponse(
   response: Response,
+  readBody: () => Promise<string> = () => response.text(),
 ): Promise<SpooledError> {
-  const requestId = response.headers.get("X-Request-ID") ?? undefined;
-  const body = await parseErrorBody(response);
+  const body = await parseErrorBody(response, readBody);
+  const error = errorForStatus(response, body);
+  return isApiAnswer(response.headers.get("X-Api-Version"), body?.json)
+    ? error
+    : markForeign(error);
+}
 
+function errorForStatus(
+  response: Response,
+  body: ApiErrorBody | null,
+): SpooledError {
+  const requestId = response.headers.get("X-Request-ID") ?? undefined;
   const message =
     body?.message || response.statusText || `HTTP ${response.status}`;
   const code = body?.code || "UNKNOWN_ERROR";
@@ -530,6 +618,7 @@ export async function createErrorFromResponse(
           code,
           details,
           requestId,
+          parseRateLimitHeaders(response.headers).retryAfter,
         );
       }
       return new SpooledError(
@@ -556,9 +645,12 @@ export function isRetryableError(error: unknown): boolean {
   if (error instanceof SpooledError) {
     return error.isRetryable();
   }
-  // Network errors from fetch are typically retryable
-  if (error instanceof TypeError) {
-    return true;
-  }
-  return false;
+  // `fetch` reports a network failure as a TypeError. So does JavaScript for a
+  // mistake in the code (a BigInt in JSON, a property of undefined), and no
+  // retry repairs that.
+  return error instanceof TypeError && FETCH_FAILURE.test(error.message);
 }
+
+/** How Node, Chromium, Firefox and Safari word a failed `fetch`. */
+const FETCH_FAILURE =
+  /^(fetch failed|failed to fetch|load failed|terminated|network ?(error|request failed))/i;

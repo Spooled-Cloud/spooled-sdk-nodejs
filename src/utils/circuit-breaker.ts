@@ -41,6 +41,17 @@ export interface CircuitBreakerOptions extends CircuitBreakerConfig {
   isFailure?: (error: Error) => boolean;
 }
 
+/** The call that an attempt given to {@link CircuitBreaker.execute} belongs to. */
+export interface CircuitBreakerCall {
+  /**
+   * Set once a failed attempt of this call was counted. Pass the same object
+   * with every retry: they then count as one failure, not as one each.
+   */
+  failureCounted?: boolean;
+  /** Whether the caller gave up, which says nothing about the API's health. */
+  isCancelled?: () => boolean;
+}
+
 /**
  * Default circuit breaker failure predicate.
  *
@@ -70,6 +81,15 @@ export class CircuitBreaker {
   private failureCount = 0;
   private successCount = 0;
   private lastFailureTime: number = 0;
+  /** When the circuit opened: failures that arrive later do not prolong it. */
+  private openedAt = 0;
+  /**
+   * Goes up with every state change. An attempt that ends in another period
+   * than it began in is old news and is not counted.
+   */
+  private period = 0;
+  /** Attempts on the wire that test the API in the half-open state. */
+  private probes = 0;
   private readonly config: CircuitBreakerOptions;
 
   constructor(config: CircuitBreakerOptions) {
@@ -83,7 +103,7 @@ export class CircuitBreaker {
     // Check if we should transition from OPEN to HALF_OPEN
     if (this.state === CircuitState.OPEN) {
       const now = Date.now();
-      if (now - this.lastFailureTime >= this.config.timeout) {
+      if (now - this.openedAt >= this.config.timeout) {
         this.transitionTo(CircuitState.HALF_OPEN);
       }
     }
@@ -105,8 +125,15 @@ export class CircuitBreaker {
       return true;
     }
 
-    const state = this.getState();
-    return state === CircuitState.CLOSED || state === CircuitState.HALF_OPEN;
+    switch (this.getState()) {
+      case CircuitState.CLOSED:
+        return true;
+      case CircuitState.HALF_OPEN:
+        // As many attempts at a time as can still close the circuit.
+        return this.probes < this.config.successThreshold - this.successCount;
+      default:
+        return false;
+    }
   }
 
   /**
@@ -133,20 +160,20 @@ export class CircuitBreaker {
    * Record a failed request
    */
   recordFailure(error: Error): void {
-    if (!this.config.enabled) {
-      return;
+    if (this.config.enabled && this.isFailure(error)) {
+      this.countFailure();
     }
+  }
 
-    // Check if this error should count as a failure. Call a caller predicate
-    // as a method of its options, as 1.3.0 did, so one that reads `this` works.
-    const shouldCount = this.config.isFailure
+  private isFailure(error: Error): boolean {
+    // Call a caller predicate as a method of its options, as 1.3.0 did, so one
+    // that reads `this` works.
+    return this.config.isFailure
       ? this.config.isFailure(error)
       : isCircuitBreakerFailure(error);
+  }
 
-    if (!shouldCount) {
-      return;
-    }
-
+  private countFailure(): void {
     this.lastFailureTime = Date.now();
 
     if (this.state === CircuitState.HALF_OPEN) {
@@ -171,6 +198,8 @@ export class CircuitBreaker {
 
     const oldState = this.state;
     this.state = newState;
+    this.period++;
+    this.probes = 0;
 
     // Reset counters on state change
     if (newState === CircuitState.CLOSED) {
@@ -180,6 +209,7 @@ export class CircuitBreaker {
       this.successCount = 0;
     } else if (newState === CircuitState.OPEN) {
       this.successCount = 0;
+      this.openedAt = Date.now();
     }
 
     // Notify listener
@@ -199,30 +229,58 @@ export class CircuitBreaker {
     this.failureCount = 0;
     this.successCount = 0;
     this.lastFailureTime = 0;
+    this.period++;
+    this.probes = 0;
   }
 
   /**
    * Execute a function with circuit breaker protection
    *
    * @param fn - Async function to execute
+   * @param call - Shared by the attempts of one call (optional)
    * @returns Promise resolving to the function result
    * @throws CircuitBreakerOpenError if circuit is open
    */
-  async execute<T>(fn: () => Promise<T>): Promise<T> {
+  async execute<T>(
+    fn: () => Promise<T>,
+    call: CircuitBreakerCall = {},
+  ): Promise<T> {
     if (!this.isAllowed()) {
       throw new CircuitBreakerOpenError(
         `Circuit breaker is open. Will retry after ${this.config.timeout}ms`,
       );
     }
 
+    const { period } = this;
+    const isProbe = this.state === CircuitState.HALF_OPEN;
+    if (isProbe) {
+      this.probes++;
+    }
+
     try {
       const result = await fn();
-      this.recordSuccess();
+      if (period === this.period) {
+        this.recordSuccess();
+      }
       return result;
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      this.recordFailure(err);
+      if (
+        this.config.enabled &&
+        period === this.period &&
+        !call.isCancelled?.() &&
+        // A failed probe always reopens the circuit.
+        (isProbe || !call.failureCounted) &&
+        this.isFailure(err)
+      ) {
+        call.failureCounted = true;
+        this.countFailure();
+      }
       throw error;
+    } finally {
+      if (isProbe && period === this.period) {
+        this.probes--;
+      }
     }
   }
 

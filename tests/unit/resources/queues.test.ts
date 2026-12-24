@@ -276,7 +276,7 @@ describe("QueuesResource", () => {
       expect(url?.search).toBe("");
     });
 
-    it("sends delete_jobs=true with { deleteJobs: true } (SDKNP-09)", async () => {
+    it("sends delete_jobs=true with { deleteJobs: true }", async () => {
       // A queue created by posting jobs has no config row: the API answers 409
       // unless delete_jobs=true is passed.
       let url: URL | undefined;

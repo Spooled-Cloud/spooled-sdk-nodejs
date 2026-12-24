@@ -6,7 +6,7 @@
  *
  * It uses the SDK's `SpooledGrpcClient`, which loads the bundled proto,
  * converts payloads and results to and from `google.protobuf.Struct`, and maps
- * gRPC errors to the SDK's error classes.
+ * the errors of unary calls to the SDK's error classes.
  *
  * Run with: npx tsx examples/grpc-streaming.ts [enqueue|batch|stream|stats|dequeue|demo]
  */

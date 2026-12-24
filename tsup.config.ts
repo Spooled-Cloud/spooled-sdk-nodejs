@@ -4,9 +4,12 @@ export default defineConfig({
   entry: {
     index: "src/index.ts",
     "worker/index": "src/worker/index.ts",
+    "rest/index": "src/rest/index.ts",
   },
   format: ["cjs", "esm"],
-  dts: true,
+  // The declaration build of tsup sets `baseUrl`, which TypeScript 6 calls
+  // deprecated
+  dts: { compilerOptions: { ignoreDeprecations: "6.0" } },
   clean: true,
   sourcemap: true,
   splitting: false,

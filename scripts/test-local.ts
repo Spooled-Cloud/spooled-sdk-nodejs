@@ -45,6 +45,7 @@ import {
   SpooledGrpcClient,
   UnsupportedOperationError,
   NotFoundError,
+  RateLimitError,
   ValidationError,
   isSpooledError,
 } from "../src/index.js";
@@ -139,6 +140,19 @@ function generateTestId(): string {
   return `test-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
 }
 
+/** Ends a test that cannot run here. It counts as skipped, not as passed. */
+class SkipTest extends Error {}
+
+function skipTest(reason: string): never {
+  throw new SkipTest(reason);
+}
+
+/** The API refuses a webhook to localhost, unless it runs for development. */
+function isUrlRefused(error: unknown): boolean {
+  return /HTTP not allowed|Invalid webhook URL/.test(String(error));
+}
+const URL_REFUSED_REASON = "the API does not allow webhooks to localhost";
+
 async function runTest(
   name: string,
   fn: () => Promise<void>,
@@ -159,6 +173,11 @@ async function runTest(
   } catch (error) {
     const duration = Date.now() - start;
     const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof SkipTest) {
+      results.push({ name, passed: true, duration, skipped: true });
+      console.log(`  ⏭️  ${name} (skipped: ${message})`);
+      return;
+    }
     results.push({ name, passed: false, duration, error: message });
     console.log(`  ✗ ${name} (${duration}ms)`);
     if (VERBOSE) {
@@ -893,19 +912,9 @@ async function testWebhooks(client: SpooledClient): Promise<void> {
       assertDefined(result.id, "webhook id");
       assertEqual(result.enabled, true, "enabled");
     } catch (e) {
-      const errMsg = String(e);
-      if (
-        errMsg.includes("HTTP not allowed") ||
-        errMsg.includes("Invalid webhook URL")
-      ) {
-        ssrfBlocked = true;
-        log(
-          "SSRF protection active - localhost webhooks blocked in production",
-        );
-        // Don't fail - this is expected in production
-      } else {
-        throw e;
-      }
+      if (!isUrlRefused(e)) throw e;
+      ssrfBlocked = true;
+      skipTest(URL_REFUSED_REASON);
     }
   });
 
@@ -920,17 +929,12 @@ async function testWebhooks(client: SpooledClient): Promise<void> {
     }
   });
 
-  const skipReason = ssrfBlocked
-    ? "SSRF protection blocked webhook creation"
-    : undefined;
+  const skipReason = URL_REFUSED_REASON;
 
   await runTest(
     "GET /api/v1/outgoing-webhooks/{id} - Get webhook",
     async () => {
-      if (!webhookId) {
-        log("No webhook to get (SSRF blocked)");
-        return;
-      }
+      if (!webhookId) throw new Error("no webhook was created");
       const webhook = await client.webhooks.get(webhookId);
       assertEqual(webhook.id, webhookId, "webhook id");
       assertEqual(webhook.url, webhookUrl, "url");
@@ -941,10 +945,7 @@ async function testWebhooks(client: SpooledClient): Promise<void> {
   await runTest(
     "PUT /api/v1/outgoing-webhooks/{id} - Update webhook",
     async () => {
-      if (!webhookId) {
-        log("No webhook to update (SSRF blocked)");
-        return;
-      }
+      if (!webhookId) throw new Error("no webhook was created");
       await client.webhooks.update(webhookId, {
         events: ["job.created", "job.completed", "job.failed", "job.started"],
       });
@@ -960,10 +961,7 @@ async function testWebhooks(client: SpooledClient): Promise<void> {
   await runTest(
     "POST /api/v1/outgoing-webhooks/{id}/test - Test webhook",
     async () => {
-      if (!webhookId) {
-        log("No webhook to test (SSRF blocked)");
-        return;
-      }
+      if (!webhookId) throw new Error("no webhook was created");
       clearReceivedWebhooks();
       const result = await client.webhooks.test(webhookId);
       assertEqual(result.success, true, "test should succeed");
@@ -979,10 +977,7 @@ async function testWebhooks(client: SpooledClient): Promise<void> {
   await runTest(
     "GET /api/v1/outgoing-webhooks/{id}/deliveries - List deliveries",
     async () => {
-      if (!webhookId) {
-        log("No webhook to get deliveries (SSRF blocked)");
-        return;
-      }
+      if (!webhookId) throw new Error("no webhook was created");
       const deliveries = await client.webhooks.getDeliveries(webhookId);
       assert(Array.isArray(deliveries), "deliveries should be array");
       log(`Webhook has ${deliveries.length} deliveries`);
@@ -994,10 +989,7 @@ async function testWebhooks(client: SpooledClient): Promise<void> {
   await runTest(
     "DELETE /api/v1/outgoing-webhooks/{id} - Delete webhook",
     async () => {
-      if (!webhookId) {
-        log("No webhook to delete (SSRF blocked)");
-        return;
-      }
+      if (!webhookId) throw new Error("no webhook was created");
       await client.webhooks.delete(webhookId);
     },
     { skip: ssrfBlocked, skipReason },
@@ -2964,8 +2956,7 @@ async function testWebhookRetry(client: SpooledClient): Promise<void> {
     "POST /api/v1/outgoing-webhooks/{id}/retry/{delivery_id}",
     async () => {
       if (!webhookId) {
-        log("No webhook created, skipping retry test");
-        return;
+        skipTest(URL_REFUSED_REASON);
       }
 
       // Get deliveries first
@@ -3235,7 +3226,6 @@ async function testWebhookDelivery(client: SpooledClient): Promise<void> {
   const queueName = `${testPrefix}-webhook-delivery`;
   const webhookUrl = `http://localhost:${WEBHOOK_PORT}/webhook`;
   let webhookId = "";
-  let ssrfBlocked = false;
   let worker: SpooledWorker | null = null;
 
   await runTest("Setup webhook for job events", async () => {
@@ -3249,38 +3239,36 @@ async function testWebhookDelivery(client: SpooledClient): Promise<void> {
       });
       webhookId = result.id;
     } catch (e) {
-      const errMsg = String(e);
-      if (
-        errMsg.includes("HTTP not allowed") ||
-        errMsg.includes("Invalid webhook URL")
-      ) {
-        ssrfBlocked = true;
-        log("SSRF protection active - localhost webhooks blocked");
-        // Don't fail - expected in production
-      } else {
-        throw e;
-      }
+      if (!isUrlRefused(e)) throw e;
+      skipTest(URL_REFUSED_REASON);
     }
   });
 
+  /** Fails when the webhook for this job does not come. */
+  const expectWebhook = async (event: string, jobId: string) => {
+    const deadline = Date.now() + 15_000;
+    const isIt = (w: WebhookPayload) =>
+      w.event === event && w.data?.job_id === jobId;
+    while (!receivedWebhooks.some(isIt)) {
+      if (Date.now() > deadline) {
+        const got = receivedWebhooks.map((w) => w.event).join(", ") || "none";
+        throw new Error(`no ${event} webhook in 15 s (received: ${got})`);
+      }
+      await sleep(100);
+    }
+  };
+
   await runTest("Create job and receive job.created webhook", async () => {
-    await client.jobs.create({
+    if (!webhookId) skipTest(URL_REFUSED_REASON);
+    const { id } = await client.jobs.create({
       queueName,
       payload: { test: "webhook-delivery" },
     });
-
-    // Wait for webhook
-    const webhook = await waitForWebhook("job.created", 3000);
-    // Note: Webhook delivery is async, might not be immediate
-    if (webhook) {
-      assertDefined(webhook.data, "webhook data");
-      log("Received job.created webhook");
-    } else {
-      log("job.created webhook not received (async delivery)");
-    }
+    await expectWebhook("job.created", id);
   });
 
-  await runTest("Process job and verify webhooks", async () => {
+  await runTest("Process job and receive job.completed webhook", async () => {
+    if (!webhookId) skipTest(URL_REFUSED_REASON);
     worker = new SpooledWorker(client, {
       queueName,
       concurrency: 1,
@@ -3294,20 +3282,11 @@ async function testWebhookDelivery(client: SpooledClient): Promise<void> {
 
     await worker.start();
 
-    // Create another job
-    await client.jobs.create({
+    const { id } = await client.jobs.create({
       queueName,
       payload: { test: "process-for-webhook" },
     });
-
-    // Wait for processing
-    await sleep(2000);
-
-    // Check received webhooks
-    log(`Received ${receivedWebhooks.length} webhooks total`);
-    for (const wh of receivedWebhooks) {
-      log(`  - ${wh.event}`);
-    }
+    await expectWebhook("job.completed", id);
   });
 
   // Cleanup
@@ -4032,21 +4011,16 @@ async function testTierLimits(mainClient: SpooledClient): Promise<void> {
     } else if (res.status === 403) {
       // Org creation disabled in production - this is expected
       orgCreationDisabled = true;
-      log("Organization creation disabled (expected in production)");
+      skipTest("this server does not allow new organizations");
     } else {
       const text = await res.text();
       throw new Error(`Failed to create org: ${res.status} - ${text}`);
     }
   });
 
-  const skipReason = orgCreationDisabled
-    ? "Org creation disabled in production"
-    : undefined;
-
   await runTest("Tier: Free org has correct limits", async () => {
     if (orgCreationDisabled) {
-      log("Skipping - org creation disabled");
-      return;
+      skipTest("this server does not allow new organizations");
     }
     if (!tierTestApiKey) throw new Error("No API key from org creation");
 
@@ -4099,41 +4073,30 @@ async function testTierLimits(mainClient: SpooledClient): Promise<void> {
 
   await runTest("Tier: Free org job limit enforcement", async () => {
     if (orgCreationDisabled) {
-      log("Skipping - org creation disabled");
-      return;
+      skipTest("this server does not allow new organizations");
     }
-    if (!tierTestJwt) throw new Error("No JWT from tier org login");
+    if (!tierTestApiKey) throw new Error("No API key from org creation");
 
-    // Create jobs up to the limit using direct fetch with JWT
-    let created = 0;
-    let hitLimit = false;
-
-    for (let i = 0; i < 12 && !hitLimit; i++) {
-      const res = await fetch(`${BASE_URL}/api/v1/jobs`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${tierTestJwt}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          queueName: `tier-q-${i % 2}`,
-          payload: { test: i },
-        }),
+    // The free plan has 10 active jobs (see the test above): the 11th create
+    // has to be refused. The client waits out the plan's rate limit.
+    const tierClient = new SpooledClient({
+      apiKey: tierTestApiKey,
+      baseUrl: BASE_URL,
+    });
+    const create = (index: number) =>
+      tierClient.jobs.create({
+        queueName: `tier-q-${index % 2}`,
+        payload: { test: index },
       });
-
-      if (res.ok) {
-        created++;
-      } else if (res.status === 429 || res.status === 403) {
-        hitLimit = true;
-        const body = (await res.json()) as { error?: string };
-        log(`Hit limit after ${created} jobs: ${body.error || res.statusText}`);
-      }
-    }
-
-    if (!hitLimit) {
-      log(`Created ${created} jobs (limit may not be enforced in this env)`);
-    }
-    assert(created <= 12, "should not exceed max attempts");
+    for (let i = 0; i < 10; i++) await create(i);
+    const refusal = await create(10).then(
+      ({ id }) => `created job ${id}`,
+      (error) => error,
+    );
+    assert(
+      refusal instanceof RateLimitError && refusal.isQuota,
+      `the 11th job should be over the plan's limit: ${refusal}`,
+    );
   });
 }
 
@@ -4281,17 +4244,7 @@ async function testConcurrentOperations(client: SpooledClient): Promise<void> {
     // Count total claimed jobs
     const totalClaimed = claims.reduce((sum, c) => sum + c.jobs.length, 0);
 
-    // Ideally only one should get the job, but log actual behavior
-    if (totalClaimed === 1) {
-      log("Race condition handled correctly - only one worker claimed");
-    } else {
-      log(
-        `Warning: ${totalClaimed} workers claimed the same job (race condition issue)`,
-      );
-    }
-
-    // Accept any non-zero claim (at least the job was claimed)
-    assert(totalClaimed >= 1, "at least one worker should claim the job");
+    assertEqual(totalClaimed, 1, "workers that got the job");
 
     // Cleanup
     await Promise.all(
@@ -4319,9 +4272,8 @@ async function testConcurrentOperations(client: SpooledClient): Promise<void> {
     });
 
     if (claimed.jobs.length === 0) {
-      log("No job claimed - skipping concurrent complete test");
       await client.workers.deregister(worker.id);
-      return;
+      throw new Error("the job was not claimed");
     }
 
     // Try to complete the same job multiple times concurrently
@@ -4593,7 +4545,12 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  console.log("\n🎉 ALL TESTS PASSED!\n");
+  console.log(
+    `\n🎉 No test failed${skipped > 0 ? `, ${skipped} did not run` : ""}.\n`,
+  );
 }
 
-main().catch(console.error);
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

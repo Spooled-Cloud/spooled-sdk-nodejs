@@ -4,7 +4,7 @@
  * Types for API key operations.
  */
 
-/** API key summary (without sensitive data) */
+/** API key summary (without sensitive data). Optional fields are `null` when they are not set: check them with `== null`. */
 export interface ApiKeySummary {
   id: string;
   name: string;
@@ -20,6 +20,19 @@ export interface ApiKeySummary {
    */
   lastUsed?: string;
   expiresAt?: string;
+  /**
+   * Made by Spooled itself (the key of the dashboard after an email login). It
+   * does not count toward the plan's number of keys.
+   */
+  isSystem?: boolean;
+}
+
+/** Parameters for listing API keys */
+export interface ListApiKeysParams {
+  /** Page size (1-100, default 100) */
+  limit?: number;
+  /** Keys to skip */
+  offset?: number;
 }
 
 /** Parameters for creating an API key */
@@ -40,6 +53,8 @@ export interface CreateApiKeyResponse {
   /** The raw API key - only shown once! */
   key: string;
   name: string;
+  /** Allowed queues (empty = all) */
+  queues?: string[];
   createdAt: string;
   expiresAt?: string;
 }

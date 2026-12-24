@@ -42,7 +42,7 @@ describe("Retry", () => {
 
     it("should use retryAfterSeconds when provided", () => {
       const config = { ...defaultConfig };
-      expect(calculateDelay(1, config, 60)).toBe(30000); // Capped at maxDelay
+      expect(calculateDelay(1, config, 60)).toBe(60000); // Not cut to maxDelay
       expect(calculateDelay(1, config, 5)).toBe(5000);
     });
 
@@ -64,6 +64,21 @@ describe("Retry", () => {
         expect(delay).toBeLessThanOrEqual(1250); // 1000 + 25% jitter
       });
     });
+  });
+
+  it("keeps the jitter below maxDelay, and keeps it at the cap", () => {
+    const config = {
+      ...defaultConfig,
+      jitter: true,
+      baseDelay: 1000,
+      maxDelay: 30000,
+    };
+    const delays = Array.from({ length: 200 }, () =>
+      calculateDelay(10, config),
+    );
+    expect(Math.max(...delays)).toBeLessThanOrEqual(30000);
+    expect(Math.min(...delays)).toBeGreaterThanOrEqual(24000);
+    expect(new Set(delays).size).toBeGreaterThan(1);
   });
 
   describe("shouldRetry", () => {

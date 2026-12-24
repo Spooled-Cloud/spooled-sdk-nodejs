@@ -3,6 +3,7 @@
  * and Content-Type on body-less requests.
  */
 
+import { Buffer } from "node:buffer";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
@@ -44,7 +45,7 @@ function makeClient(options: Record<string, unknown> = {}): SpooledClient {
   });
 }
 
-describe("ack retries (SDKNP-05)", () => {
+describe("ack retries", () => {
   // eslint-disable-next-line no-unused-vars
   const acks: Array<[string, (c: SpooledClient) => Promise<unknown>, string]> =
     [
@@ -180,7 +181,7 @@ describe("ack retries (SDKNP-05)", () => {
     expect(attempts).toBe(1);
   });
 
-  it("retries job creation that carries an idempotencyKey (SDKNP-22)", async () => {
+  it("retries job creation that carries an idempotencyKey", async () => {
     let attempts = 0;
     server.use(
       http.post(`${BASE}/jobs`, () => {
@@ -221,9 +222,10 @@ describe("jobs.fail text (item 4)", () => {
     expect((await failBody("")).error).toBe("Job failed");
   });
 
-  it("truncates over-long text to 2048 characters", async () => {
+  it("truncates text over 4096 bytes and marks it", async () => {
     const sent = (await failBody("é".repeat(3000))).error;
-    expect(Array.from(sent)).toHaveLength(2048);
+    expect(Buffer.byteLength(sent)).toBeLessThanOrEqual(4096);
+    expect(sent).toMatch(/^é+\.\.\. \[truncated\]$/);
   });
 
   it("leaves ordinary text alone", async () => {
@@ -231,7 +233,7 @@ describe("jobs.fail text (item 4)", () => {
   });
 });
 
-describe("quota 429 (SDKNP-06)", () => {
+describe("quota 429", () => {
   const quotaBody = {
     error: "limit_exceeded",
     code: "QUOTA_EXCEEDED",
@@ -322,7 +324,7 @@ describe("quota 429 (SDKNP-06)", () => {
   });
 });
 
-describe("rate-limit 429 burst and the circuit breaker (SDKNP-32)", () => {
+describe("rate-limit 429 burst and the circuit breaker", () => {
   const rateLimitBody = {
     error: "rate_limit_exceeded",
     code: "RATE_LIMIT_EXCEEDED",
@@ -364,7 +366,7 @@ describe("rate-limit 429 burst and the circuit breaker (SDKNP-32)", () => {
       }),
     );
 
-    // Default breaker (threshold 5, 30 s); fastRetry caps the 1 s Retry-After.
+    // Default breaker (threshold 5, 30 s).
     const client = makeClient();
     const results = await Promise.allSettled(
       Array.from({ length: concurrent }, () => client.jobs.getStats()),
@@ -509,7 +511,7 @@ describe("rate-limit 429 burst and the circuit breaker (SDKNP-32)", () => {
   });
 });
 
-describe("single-flight token refresh (SDKNP-07)", () => {
+describe("single-flight token refresh", () => {
   function createRaw() {
     const config = resolveConfig({
       apiKey: "sk_test_123",
@@ -673,7 +675,7 @@ describe("single-flight token refresh (SDKNP-07)", () => {
   });
 });
 
-describe("Content-Type on body-less requests (SDKNP-08)", () => {
+describe("Content-Type on body-less requests", () => {
   it("sends no Content-Type when pause has no reason", async () => {
     let contentType: string | null = "unset";
     let body = "unset";

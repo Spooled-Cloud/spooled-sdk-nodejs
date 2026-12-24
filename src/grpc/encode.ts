@@ -3,6 +3,8 @@
  * StreamJobs / ProcessJobs streams.
  */
 
+import { ValidationError } from "../errors.js";
+import { dateToTimestamp } from "./types.js";
 import type {
   GrpcCompleteRequest,
   GrpcEnqueueRequest,
@@ -11,6 +13,7 @@ import type {
   GrpcJob,
   GrpcProcessRequest,
   GrpcProcessResponse,
+  GrpcTimestamp,
 } from "./types.js";
 
 /**
@@ -38,12 +41,30 @@ interface ProtobufStruct {
   fields: Record<string, ProtobufValue>;
 }
 
+/**
+ * A payload or result as a Struct, holding what `JSON.stringify` makes of it:
+ * REST sends exactly that. A BigInt, which JSON has no form for, becomes its
+ * digits, as the API writes integers above 2^53.
+ */
 function encodeStruct(
   value: Record<string, unknown> | null | undefined,
 ): ProtobufStruct | undefined {
-  if (value == null) {
-    return undefined;
-  }
+  const text = JSON.stringify(value ?? null, (_key, entry) =>
+    typeof entry === "bigint" ? entry.toString() : entry,
+  );
+  const plain = JSON.parse(text ?? "null");
+  return plain === null ? undefined : encodeFields(plain);
+}
+
+type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
+function encodeFields(value: { [key: string]: JsonValue }): ProtobufStruct {
   return {
     fields: Object.fromEntries(
       Object.entries(value).map(([key, entry]) => [key, encodeValue(entry)]),
@@ -51,8 +72,8 @@ function encodeStruct(
   };
 }
 
-function encodeValue(value: unknown): ProtobufValue {
-  if (value == null) {
+function encodeValue(value: JsonValue): ProtobufValue {
+  if (value === null) {
     return { nullValue: 0 };
   }
   if (Array.isArray(value)) {
@@ -65,11 +86,21 @@ function encodeValue(value: unknown): ProtobufValue {
       return { stringValue: value };
     case "boolean":
       return { boolValue: value };
-    case "object":
-      return { structValue: encodeStruct(value as Record<string, unknown>)! };
     default:
-      return { stringValue: String(value) };
+      return { structValue: encodeFields(value) };
   }
+}
+
+/** `scheduledAt` in the form the proto wants; the loader takes nothing else. */
+function encodeTimestamp(value: GrpcTimestamp | Date | string): GrpcTimestamp {
+  if (typeof value !== "string" && !("getTime" in value)) {
+    return value;
+  }
+  const timestamp = dateToTimestamp(value);
+  if (timestamp.seconds === "NaN") {
+    throw new ValidationError(`scheduledAt is not a valid time: ${value}`);
+  }
+  return timestamp;
 }
 
 function decodeStruct(
@@ -127,8 +158,8 @@ export function encodeEnqueueRequest(
   if (params.idempotencyKey !== undefined && params.idempotencyKey !== "") {
     encoded.idempotencyKey = params.idempotencyKey;
   }
-  if (params.scheduledAt !== undefined) {
-    encoded.scheduledAt = params.scheduledAt;
+  if (params.scheduledAt != null) {
+    encoded.scheduledAt = encodeTimestamp(params.scheduledAt);
   }
   if (params.tags !== undefined) {
     encoded.tags = params.tags;

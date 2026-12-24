@@ -49,7 +49,7 @@ function makeFakeClient(jobOverrides: Record<string, unknown> = {}) {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const flushPromises = async () => {
-  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
 };
 
 describe("SpooledWorker shutdown", () => {
@@ -83,6 +83,7 @@ describe("SpooledWorker shutdown", () => {
     expect(fail).toHaveBeenCalledWith(
       "job_1",
       expect.objectContaining({ error: "Worker shutdown timeout" }),
+      expect.anything(),
     );
     expect(worker.getActiveJobCount()).toBe(0);
 
@@ -152,8 +153,16 @@ describe("SpooledWorker lease fencing", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(heartbeat.mock.calls).toEqual(
       expect.arrayContaining([
-        ["job_1", expect.objectContaining({ leaseId: "lease_old" })],
-        ["job_1", expect.objectContaining({ leaseId: "lease_new" })],
+        [
+          "job_1",
+          expect.objectContaining({ leaseId: "lease_old" }),
+          expect.anything(),
+        ],
+        [
+          "job_1",
+          expect.objectContaining({ leaseId: "lease_new" }),
+          expect.anything(),
+        ],
       ]),
     );
 
@@ -166,6 +175,7 @@ describe("SpooledWorker lease fencing", () => {
         leaseId: "lease_old",
         result: { execution: "old" },
       }),
+      expect.anything(),
     );
     expect(fail).not.toHaveBeenCalled();
     expect(worker.getActiveJobCount()).toBe(1);
@@ -178,6 +188,7 @@ describe("SpooledWorker lease fencing", () => {
     expect(heartbeat).toHaveBeenCalledWith(
       "job_1",
       expect.objectContaining({ leaseId: "lease_new" }),
+      expect.anything(),
     );
 
     executions[1].resolve();
@@ -189,6 +200,7 @@ describe("SpooledWorker lease fencing", () => {
         leaseId: "lease_new",
         result: { execution: "new" },
       }),
+      expect.anything(),
     );
     expect(worker.getActiveJobCount()).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
@@ -261,6 +273,7 @@ describe("SpooledWorker lease fencing", () => {
     expect(complete).toHaveBeenCalledWith(
       "job_legacy",
       expect.objectContaining({ result: { execution: "legacy-old" } }),
+      expect.anything(),
     );
     expect("leaseId" in complete.mock.calls[0][1]).toBe(false);
     expect(fail).not.toHaveBeenCalled();
@@ -279,6 +292,7 @@ describe("SpooledWorker lease fencing", () => {
     expect(complete).toHaveBeenCalledWith(
       "job_legacy",
       expect.objectContaining({ result: { execution: "legacy-new" } }),
+      expect.anything(),
     );
     expect("leaseId" in complete.mock.calls[1][1]).toBe(false);
     expect(worker.getActiveJobCount()).toBe(0);
@@ -312,10 +326,12 @@ describe("SpooledWorker lease fencing", () => {
     expect(heartbeat).toHaveBeenCalledWith(
       "job_1",
       expect.objectContaining({ workerId: "w1", leaseId: "lease_1" }),
+      expect.anything(),
     );
     expect(complete).toHaveBeenCalledWith(
       "job_1",
       expect.objectContaining({ workerId: "w1", leaseId: "lease_1" }),
+      expect.anything(),
     );
   });
 
@@ -344,6 +360,7 @@ describe("SpooledWorker lease fencing", () => {
         error: "boom",
         leaseId: "lease_1",
       }),
+      expect.anything(),
     );
   });
 

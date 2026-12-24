@@ -8,7 +8,7 @@ const ADDRESS = process.env.SPOOLED_GRPC_ADDRESS ?? "grpc.spooled.cloud:443";
 async function main() {
   console.log("Creating gRPC client...");
   let start = Date.now();
-  // Don't specify useTls - let it auto-detect from port 443
+  // TLS is on unless the address is localhost
   const client = new SpooledGrpcClient({ address: ADDRESS, apiKey: API_KEY });
   console.log(`Client created: ${Date.now() - start}ms`);
 

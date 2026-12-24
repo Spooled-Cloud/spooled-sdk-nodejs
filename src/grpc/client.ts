@@ -31,7 +31,7 @@ import type {
   GrpcCompleteResponse,
   GrpcFailRequest,
   GrpcFailResponse,
-  GrpcRenewLeaseRequest,
+  GrpcLeaseRenewal,
   GrpcRenewLeaseResponse,
   GrpcGetJobRequest,
   GrpcGetJobResponse,
@@ -78,7 +78,7 @@ interface QueueServiceClient extends grpc.Client {
   Dequeue: UnaryMethod<GrpcDequeueRequest, GrpcDequeueResponse>;
   Complete: UnaryMethod<GrpcCompleteRequest, GrpcCompleteResponse>;
   Fail: UnaryMethod<GrpcFailRequest, GrpcFailResponse>;
-  RenewLease: UnaryMethod<GrpcRenewLeaseRequest, GrpcRenewLeaseResponse>;
+  RenewLease: UnaryMethod<GrpcLeaseRenewal, GrpcRenewLeaseResponse>;
   GetJob: UnaryMethod<GrpcGetJobRequest, GrpcGetJobResponse>;
   GetQueueStats: UnaryMethod<
     GrpcGetQueueStatsRequest,
@@ -157,7 +157,7 @@ function grpcRetryAfter(error: grpc.ServiceError): number | undefined {
 }
 
 function createUnaryCallOptions(timeoutMs?: number): grpc.CallOptions {
-  if (timeoutMs === undefined) {
+  if (timeoutMs === undefined || timeoutMs === Infinity) {
     return {};
   }
   return { deadline: new Date(Date.now() + timeoutMs) };
@@ -217,6 +217,9 @@ function mapGrpcError(error: grpc.ServiceError, timeoutMs?: number): Error {
     case grpc.status.UNAVAILABLE:
     case grpc.status.CANCELLED:
       return new NetworkError(message, error);
+    case grpc.status.UNIMPLEMENTED:
+      // An older server, or not a Spooled server: trying again changes nothing.
+      return new ServerError(message, 501, "GRPC_UNIMPLEMENTED");
     default:
       if (error.code >= grpc.status.INTERNAL) {
         return new ServerError(message, 500, "GRPC_SERVER_ERROR");
@@ -251,6 +254,8 @@ function shouldUseTls(address: string, explicitTls?: boolean): boolean {
  * Queue operations for the gRPC client
  */
 export class GrpcQueueOperations {
+  private readonly openStreams = new Set<{ cancel(): void }>();
+
   constructor(
     private readonly client: QueueServiceClient,
     private readonly metadata: grpc.Metadata,
@@ -313,9 +318,7 @@ export class GrpcQueueOperations {
   /**
    * Renew a job's lease
    */
-  async renewLease(
-    params: GrpcRenewLeaseRequest,
-  ): Promise<GrpcRenewLeaseResponse> {
+  async renewLease(params: GrpcLeaseRenewal): Promise<GrpcRenewLeaseResponse> {
     return promisify(
       this.client,
       this.client.RenewLease,
@@ -370,13 +373,26 @@ export class GrpcQueueOperations {
    *   console.log('Received job:', job.id);
    * }
    * ```
+   *
+   * The server sends the next job when this one is settled. Leaving the loop
+   * early cancels the call; another loop over the same stream makes a new one.
    */
   streamJobs(
     params: GrpcStreamJobsRequest,
     options?: StreamOptions,
   ): JobStream {
-    const call = this.client.StreamJobs(params, this.metadata);
-    return createJobStream(call, options);
+    const call = () => this.client.StreamJobs(params, this.metadata);
+    const stream = createJobStream(
+      call(),
+      options,
+      () => this.openStreams.delete(stream),
+      () => {
+        this.openStreams.add(stream);
+        return call();
+      },
+    );
+    this.openStreams.add(stream);
+    return stream;
   }
 
   /**
@@ -391,9 +407,16 @@ export class GrpcQueueOperations {
    *
    * // Process responses
    * for await (const response of stream.receive()) {
+   *   if (response.complete) break; // or ask for the next job
    *   if (response.job) {
    *     // Process the job
-   *     stream.send({ complete: { jobId: response.job.id, workerId: 'worker-1' } });
+   *     stream.send({
+   *       complete: {
+   *         jobId: response.job.id,
+   *         workerId: 'worker-1',
+   *         leaseId: response.job.leaseId!,
+   *       },
+   *     });
    *   }
    * }
    *
@@ -402,7 +425,23 @@ export class GrpcQueueOperations {
    */
   processJobs(options?: StreamOptions): ProcessJobsStream {
     const call = this.client.ProcessJobs(this.metadata);
-    return createProcessJobsStream(call, options);
+    const stream = createProcessJobsStream(call, options, () =>
+      this.openStreams.delete(stream),
+    );
+    this.openStreams.add(stream);
+    return stream;
+  }
+
+  /**
+   * Cancel every open stream; their loops end without an error.
+   *
+   * @internal
+   */
+  cancelStreams(): void {
+    for (const stream of [...this.openStreams]) {
+      stream.cancel();
+    }
+    this.openStreams.clear();
   }
 }
 
@@ -543,9 +582,11 @@ export class SpooledGrpcClient {
   }
 
   /**
-   * Close all gRPC connections
+   * Close all gRPC connections. Open streams are cancelled: their loops end
+   * without an error.
    */
   close(): void {
+    this.queue.cancelStreams();
     this.queueClient.close();
     this.workerClient.close();
   }

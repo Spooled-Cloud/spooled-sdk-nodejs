@@ -4,18 +4,20 @@
  * Provides a fetch wrapper with:
  * - URL building and query string encoding
  * - JSON request/response handling
- * - Timeout support via AbortController
+ * - A timeout that covers the whole answer, and caller aborts
  * - Automatic retry with exponential backoff
  * - Circuit breaker protection
  * - Case conversion (camelCase <-> snake_case)
  */
 
 import type { ResolvedConfig, DebugFn } from "../config.js";
-import { API_BASE_PATH } from "../config.js";
+import { API_BASE_PATH, normalizeBaseUrl } from "../config.js";
 import type { RetryConfig } from "../config.js";
 import {
   createErrorFromResponse,
+  isRetryableError,
   NetworkError,
+  NotFoundError,
   parseRateLimitHeaders,
   RateLimitError,
   TimeoutError,
@@ -27,8 +29,10 @@ import {
   convertResponse,
   convertQueryParams,
 } from "./casing.js";
-import { withRetry } from "./retry.js";
-import { CircuitBreaker } from "./circuit-breaker.js";
+import { mayHaveArrived } from "./ack.js";
+import { isForeign, markForeign } from "./api-answer.js";
+import { MAX_TIMER_MS, withRetry } from "./retry.js";
+import { CircuitBreaker, type CircuitBreakerCall } from "./circuit-breaker.js";
 import { parseApiJson } from "./json.js";
 
 /**
@@ -45,8 +49,33 @@ export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 /** Query parameters type */
 export type QueryParams = Record<string, string | number | boolean | undefined>;
 
+/** Options for a single call. */
+export interface RequestOptions {
+  /**
+   * Cancels the call, also while it waits for a retry. The call then rejects
+   * with the signal's reason (an `AbortError` unless you chose another).
+   */
+  signal?: AbortSignal;
+  /**
+   * Time for one attempt in milliseconds, the response body included (default:
+   * the client's `timeout`)
+   */
+  timeout?: number;
+  /** Send the request once, without the client's retries */
+  skipRetry?: boolean;
+}
+
+/** Whether earlier attempts of a call may have reached the server. */
+export interface AttemptHistory {
+  /**
+   * An attempt was sent and no usable answer came back (connection lost,
+   * timeout, 5xx, 408), so the server may have carried the request out.
+   */
+  unanswered?: boolean;
+}
+
 /** Request options for HTTP client */
-export interface HttpRequestOptions {
+export interface HttpRequestOptions extends RequestOptions {
   /** HTTP method (default: GET) */
   method?: HttpMethod;
   /** Request body (will be JSON stringified) */
@@ -65,14 +94,21 @@ export interface HttpRequestOptions {
   skipApiPrefix?: boolean;
   /** Additional headers */
   headers?: Record<string, string>;
-  /** Request timeout in milliseconds (overrides client default) */
-  timeout?: number;
   /** Whether to skip case conversion for request body */
   skipRequestConversion?: boolean;
   /** Whether to skip case conversion for response body */
   skipResponseConversion?: boolean;
-  /** Whether to skip retry logic */
-  skipRetry?: boolean;
+  /**
+   * Send the request even while the circuit breaker is open, and leave its
+   * outcome out of the breaker's count.
+   *
+   * For calls that keep a job alive or report its result: refusing them for
+   * the breaker's 30 s lost every lease and every finished result after an
+   * outage of a few seconds.
+   */
+  skipCircuitBreaker?: boolean;
+  /** Filled in by the client while the call runs */
+  history?: AttemptHistory;
   /**
    * The request is safe to replay even though it is a POST/PATCH, so network
    * errors, timeouts, 5xx and 408 are retried like they are for a GET.
@@ -87,8 +123,6 @@ export interface HttpRequestOptions {
    * Set on the auth calls that the refresh itself makes.
    */
   skipAuthRefresh?: boolean;
-  /** Optional abort signal */
-  signal?: AbortSignal;
 }
 
 /** HTTP response wrapper */
@@ -101,6 +135,130 @@ export interface HttpResponse<T> {
   data: T;
 }
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/** What the caller's signal says; an `AbortError` when it says nothing usable. */
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("This operation was aborted", "AbortError");
+}
+
+/**
+ * The time limit of one attempt, together with the caller's own signal.
+ *
+ * It runs until {@link Deadline.dispose}: a limit that ended with the headers
+ * let a response body that never came block the call for good.
+ */
+class Deadline {
+  private readonly controller = new AbortController();
+  private readonly over: Promise<never>;
+  private readonly timer: ReturnType<typeof setTimeout>;
+  private readonly onCallerAbort = () => this.controller.abort();
+  private timedOut = false;
+
+  constructor(
+    private readonly timeoutMs: number,
+    private readonly caller?: AbortSignal,
+  ) {
+    this.over = new Promise((_resolve, reject) => {
+      this.signal.addEventListener("abort", () => reject(new Error("over")), {
+        once: true,
+      });
+    });
+    // It may fire while nobody waits for it.
+    this.over.catch(() => {});
+    this.timer = setTimeout(
+      () => {
+        this.timedOut = true;
+        this.controller.abort();
+      },
+      Math.min(timeoutMs, MAX_TIMER_MS),
+    );
+    if (caller?.aborted) {
+      this.controller.abort();
+    } else {
+      caller?.addEventListener("abort", this.onCallerAbort, { once: true });
+    }
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  /**
+   * Settle like `work`, or reject when the time is up or the caller aborts,
+   * even if `work` ignores the signal. Anything else that goes wrong is a
+   * {@link NetworkError}.
+   */
+  async run<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      this.throwIfAborted();
+      return await Promise.race([work(), this.over]);
+    } catch (error) {
+      this.throwIfAborted();
+      if (this.timedOut) {
+        throw new TimeoutError(
+          `Request timed out after ${this.timeoutMs}ms`,
+          this.timeoutMs,
+        );
+      }
+      if (error instanceof SpooledError) {
+        throw error;
+      }
+      const cause = error instanceof Error ? error : undefined;
+      throw new NetworkError(
+        `Network request failed: ${cause?.message ?? "Unknown error"}`,
+        cause,
+      );
+    }
+  }
+
+  throwIfAborted(): void {
+    if (this.caller?.aborted) {
+      throw abortReason(this.caller);
+    }
+  }
+
+  dispose(): void {
+    clearTimeout(this.timer);
+    this.caller?.removeEventListener("abort", this.onCallerAbort);
+  }
+}
+
+/** Drop a body nobody reads, so that its connection can be used again. */
+function discardBody(response: Response): void {
+  response.body?.cancel().catch(() => {});
+}
+
+/**
+ * A redirect as an error.
+ *
+ * `fetch` would follow it: an admin key or webhook token goes to the new host,
+ * and after a 301 or 302 a POST arrives as a GET without its body, so a call
+ * that created nothing looked like a success.
+ */
+function redirectError(url: string, response: Response): SpooledError {
+  let target: string | undefined;
+  try {
+    // Without the query: it can hold a token.
+    const { origin, pathname } = new URL(
+      response.headers.get("Location")!,
+      url,
+    );
+    target = `${origin}${pathname}`;
+  } catch {
+    // No Location, or not a URL. A browser hides it altogether.
+  }
+  return new SpooledError(
+    `The API answered with a redirect${target ? ` to ${target}` : ""}. ` +
+      "Redirects are not followed; set baseUrl to the final address of the API.",
+    response.status,
+    "REDIRECT",
+    target ? { location: target } : undefined,
+  );
+}
+
 /**
  * HTTP Client class
  *
@@ -110,12 +268,15 @@ export class HttpClient {
   private readonly config: ResolvedConfig;
   private readonly circuitBreaker: CircuitBreaker;
   private readonly debug: DebugFn | null;
+  private readonly baseUrl: string;
 
   /** Current authentication token (API key or JWT) */
   private authToken: string | undefined;
 
   /** Optional function to mint a fresh access token (set when auto-refresh is enabled) */
   private refreshTokenFn: (() => Promise<string>) | null = null;
+  /** Whether the current access token is known to have run out */
+  private isTokenExpired: () => boolean = () => false;
 
   /**
    * The refresh currently in flight, shared by every request that gets a 401
@@ -131,6 +292,7 @@ export class HttpClient {
     this.config = config;
     this.circuitBreaker = circuitBreaker;
     this.debug = config.debug;
+    this.baseUrl = normalizeBaseUrl(config.baseUrl);
 
     // Set initial auth token
     this.authToken = config.accessToken ?? config.apiKey;
@@ -157,9 +319,16 @@ export class HttpClient {
    *
    * When set, an expired-token 401 on the data plane triggers a single
    * refresh + retry of the original request with the new token.
+   *
+   * @param isExpired - Optional: whether the current token has run out. Such a
+   *   token is replaced before the request instead of after its 401.
    */
-  setRefreshTokenFn(fn: () => Promise<string>): void {
+  setRefreshTokenFn(
+    fn: () => Promise<string>,
+    isExpired: () => boolean = () => false,
+  ): void {
     this.refreshTokenFn = fn;
+    this.isTokenExpired = isExpired;
   }
 
   /**
@@ -202,7 +371,7 @@ export class HttpClient {
       : path.startsWith("/api/")
         ? path
         : `${API_BASE_PATH}${path}`;
-    const url = new URL(fullPath, this.config.baseUrl);
+    const url = new URL(`${this.baseUrl}${fullPath}`);
 
     if (params) {
       const convertedParams = convertQueryParams(params);
@@ -244,52 +413,27 @@ export class HttpClient {
   }
 
   /**
-   * Execute a fetch request with timeout
+   * The request body as it goes on the wire.
+   *
+   * Encoded once, before the first attempt: `JSON.stringify` throws on a BigInt
+   * or a cycle, which is a mistake in the caller's data and not a failed
+   * request to repeat.
    */
-  private async fetchWithTimeout(
-    url: string,
-    init: RequestInit,
-    timeoutMs: number,
-    externalSignal?: AbortSignal,
-  ): Promise<Response> {
-    const controller = new AbortController();
-    const { signal } = controller;
-
-    // Link external signal to our controller
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        controller.abort();
-      } else {
-        externalSignal.addEventListener("abort", () => controller.abort(), {
-          once: true,
-        });
-      }
+  private encodeBody(options: HttpRequestOptions): RequestInit["body"] {
+    if ((options.method ?? "GET") === "GET") {
+      return undefined;
     }
-
-    // Set up timeout
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const response = await this.config.fetch(url, {
-        ...init,
-        signal,
-      });
-      return response;
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
-        // Check if this was a timeout or user abort
-        if (externalSignal?.aborted) {
-          throw error; // User aborted
-        }
-        throw new TimeoutError(
-          `Request timed out after ${timeoutMs}ms`,
-          timeoutMs,
-        );
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
+    if (options.rawBody !== undefined) {
+      return options.rawBody as unknown as RequestInit["body"];
     }
+    if (options.body === undefined) {
+      return undefined;
+    }
+    return JSON.stringify(
+      options.skipRequestConversion
+        ? options.body
+        : convertRequest(options.body),
+    );
   }
 
   /**
@@ -297,114 +441,139 @@ export class HttpClient {
    */
   private async executeRequest<T>(
     url: string,
+    body: RequestInit["body"],
     options: HttpRequestOptions,
     hasRefreshed = false,
   ): Promise<HttpResponse<T>> {
     const method = options.method ?? "GET";
+    const canRefresh = this.refreshTokenFn !== null && !options.skipAuthRefresh;
+
+    // A token known to have run out only buys a 401. When the refresh fails the
+    // request goes out with the old token and reports that 401.
+    if (canRefresh && !hasRefreshed && this.isTokenExpired()) {
+      await this.refreshAuthToken();
+    }
+
     // The token this attempt is sent with; a 401 for an older token than the
     // current one only needs a replay, not another refresh.
     const tokenUsed = this.authToken;
     const headers = this.buildHeaders(options.headers);
-    const timeout = options.timeout ?? this.config.timeout;
-
-    // Build request init
-    const init: RequestInit = {
-      method,
-      headers,
-    };
-
-    // Add body for methods that support it
-    if (method !== "GET") {
-      if (options.rawBody !== undefined) {
-        init.body = options.rawBody as unknown as RequestInit["body"];
-      } else if (options.body !== undefined) {
-        const body = options.skipRequestConversion
-          ? options.body
-          : convertRequest(options.body);
-        init.body = JSON.stringify(body);
-      }
-    }
-
     // The default `Content-Type: application/json` is only true when there is a
     // body. An empty body that claims to be JSON makes the API's optional-body
     // extractors (e.g. POST /queues/{name}/pause) fail with "EOF while parsing".
-    if (init.body === undefined) {
+    if (body === undefined) {
       headers.delete("Content-Type");
     }
 
+    const timeout = options.timeout ?? this.config.timeout;
     this.debug?.(`${method} ${url}`, { timeout, hasBody: !!options.body });
 
-    let response: Response;
+    const deadline = new Deadline(timeout, options.signal);
     try {
-      response = await this.fetchWithTimeout(
-        url,
-        init,
-        timeout,
-        options.signal,
+      const response = await deadline.run(() =>
+        this.config.fetch(url, {
+          method,
+          headers,
+          body,
+          redirect: "manual",
+          signal: deadline.signal,
+        }),
       );
-    } catch (error) {
-      if (error instanceof TimeoutError || error instanceof SpooledError) {
-        throw error;
+
+      this.debug?.(`Response: ${response.status}`, { url });
+
+      this.recordRateLimit(response.headers);
+
+      if (
+        response.type === "opaqueredirect" ||
+        REDIRECT_STATUSES.has(response.status)
+      ) {
+        discardBody(response);
+        throw redirectError(url, response);
       }
-      // Network error (fetch failed to get a response)
-      const cause = error instanceof Error ? error : undefined;
-      throw new NetworkError(
-        `Network request failed: ${cause?.message ?? "Unknown error"}`,
-        cause,
-      );
-    }
 
-    this.debug?.(`Response: ${response.status}`, { url });
+      if (response.ok) {
+        return {
+          status: response.status,
+          headers: response.headers,
+          data: await this.readData<T>(response, deadline, options),
+        };
+      }
 
-    this.recordRateLimit(response.headers);
-
-    // Handle non-OK responses
-    if (!response.ok) {
       // On an expired-token 401, refresh the access token (once, shared by
       // every concurrent request) and replay the original request. Replays are
       // limited to one per request, and the auth calls the refresh itself makes
       // are exempt, so a genuinely invalid credential can't loop.
-      if (
-        response.status === 401 &&
-        this.refreshTokenFn &&
-        !hasRefreshed &&
-        !options.skipAuthRefresh
-      ) {
-        const alreadyRefreshed = this.authToken !== tokenUsed;
-        if (alreadyRefreshed || (await this.refreshAuthToken())) {
-          return this.executeRequest<T>(url, options, true);
+      const replay = response.status === 401 && canRefresh && !hasRefreshed;
+      if (!replay) {
+        throw await this.readError(response, deadline);
+      }
+      if (this.authToken === tokenUsed) {
+        const refreshed = await this.refreshAuthToken();
+        if (!refreshed) {
+          throw await this.readError(response, deadline);
         }
       }
-
-      const apiError = await createErrorFromResponse(response);
-      throw apiError;
+      discardBody(response);
+    } finally {
+      deadline.dispose();
     }
+    return this.executeRequest<T>(url, body, options, true);
+  }
 
-    // Parse response body
-    let data: T;
-    const contentType = response.headers.get("Content-Type") || "";
-
+  /** Parse the body of a successful response. */
+  private async readData<T>(
+    response: Response,
+    deadline: Deadline,
+    options: HttpRequestOptions,
+  ): Promise<T> {
     if (response.status === 204) {
-      data = undefined as T;
-    } else if (contentType.includes("application/json")) {
-      // response.json() parses every number as a float64, which changes an
-      // integer above 2^53 before a job handler can see it. Parse the text so
-      // those integers stay exact inside payload/result (and the other
-      // free-form fields) and arrive as decimal strings.
-      const rawData = parseApiJson(await response.text()) as T;
-      data = options.skipResponseConversion
-        ? rawData
-        : convertResponse(rawData);
-    } else {
-      // Non-JSON response (e.g. Prometheus metrics text)
-      data = (await response.text()) as unknown as T;
+      return undefined as T;
     }
+    const text = await deadline.run(() => response.text());
+    const contentType = response.headers.get("Content-Type") || "";
+    if (!contentType.includes("application/json")) {
+      // Non-JSON response (e.g. Prometheus metrics text)
+      return text as unknown as T;
+    }
+    // response.json() parses every number as a float64, which changes an
+    // integer above 2^53 before a job handler can see it. Parse the text so
+    // those integers stay exact inside payload/result (and the other
+    // free-form fields) and arrive as decimal strings.
+    const rawData = parseApiJson(text) as T;
+    return options.skipResponseConversion ? rawData : convertResponse(rawData);
+  }
 
-    return {
-      status: response.status,
-      headers: response.headers,
-      data,
-    };
+  /** The error for a response with an error status. */
+  private async readError(
+    response: Response,
+    deadline: Deadline,
+  ): Promise<SpooledError> {
+    const error = await createErrorFromResponse(response, () =>
+      deadline.run(() => response.text()),
+    );
+    // A body cut short by the timeout still leaves the status, which says more
+    // than "timed out". An abort is the caller's own doing.
+    deadline.throwIfAborted();
+
+    const { pathname } = new URL(this.baseUrl);
+    const foreign = isForeign(error);
+    if (
+      error.statusCode === 404 &&
+      pathname !== "/" &&
+      (foreign || /no route matches/i.test(error.message))
+    ) {
+      // A proxy without a backend, or a path that leads nowhere, which would
+      // never pass.
+      const explained = new NotFoundError(
+        `There is no Spooled API at this address. If that lasts, check the path in baseUrl ("${pathname}"). The answer was: ${error.message}`,
+        error.code,
+        error.details,
+        error.requestId,
+      );
+      return foreign ? markForeign(explained) : explained;
+    }
+    return error;
   }
 
   /** Remember the rate-limit headers of a response that has them. */
@@ -429,28 +598,42 @@ export class HttpClient {
   ): Promise<HttpResponse<T>> {
     const url = this.buildUrl(path, options.params, options.skipApiPrefix);
     const method = options.method ?? "GET";
+    const body = this.encodeBody(options);
+    const { signal, history } = options;
 
-    // Wrap in circuit breaker
-    const execute = async (): Promise<HttpResponse<T>> => {
-      return this.circuitBreaker.execute(() =>
-        this.executeRequest<T>(url, options),
-      );
+    const send = async (): Promise<HttpResponse<T>> => {
+      try {
+        return await this.executeRequest<T>(url, body, options);
+      } catch (error) {
+        if (history && mayHaveArrived(error)) {
+          history.unanswered = true;
+        }
+        throw error;
+      }
     };
+    const call: CircuitBreakerCall = {
+      isCancelled: () => signal?.aborted === true,
+    };
+    const execute = options.skipCircuitBreaker
+      ? send
+      : () => this.circuitBreaker.execute(send, call);
 
-    // Apply retry logic if not skipped
-    if (options.skipRetry) {
-      return execute();
+    try {
+      if (options.skipRetry) {
+        return await execute();
+      }
+      return await withRetry(execute, {
+        config: this.resolveRetryConfig(method, options),
+        signal,
+        onRetry: (attempt, error, delayMs) => {
+          this.debug?.(`Retry attempt ${attempt} after ${delayMs}ms`, {
+            error: error.message,
+          });
+        },
+      });
+    } catch (error) {
+      throw signal?.aborted ? abortReason(signal) : error;
     }
-
-    return withRetry(execute, {
-      config: this.resolveRetryConfig(method, options),
-      signal: options.signal,
-      onRetry: (attempt, error, delayMs) => {
-        this.debug?.(`Retry attempt ${attempt} after ${delayMs}ms`, {
-          error: error.message,
-        });
-      },
-    });
   }
 
   /**
@@ -483,6 +666,13 @@ export class HttpClient {
   ): RetryConfig {
     const base = this.config.retry;
 
+    if (options.skipCircuitBreaker && !base.retryOn) {
+      // A proxy that answers in place of the API is no verdict about the job.
+      return {
+        ...base,
+        retryOn: (error) => isRetryableError(error) || isForeign(error),
+      };
+    }
     if (
       options.idempotent ||
       IDEMPOTENT_METHODS.has(method) ||

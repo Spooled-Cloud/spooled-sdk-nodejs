@@ -53,6 +53,12 @@ export interface SpooledClientConfig {
   wsUrl?: string;
   /** gRPC server address (default: grpc.spooled.cloud:443) */
   grpcAddress?: string;
+  /**
+   * TLS for gRPC (default: on, except for localhost). Set it to `false` for a
+   * server of your own that speaks plain HTTP/2: the API key then crosses the
+   * network unencrypted.
+   */
+  grpcUseTls?: boolean;
   /** Request timeout in milliseconds (default: 30000) */
   timeout?: number;
   /** Number of retry attempts (shorthand for retry.maxRetries) */
@@ -87,6 +93,8 @@ export interface ResolvedConfig {
   baseUrl: string;
   wsUrl: string;
   grpcAddress: string;
+  /** `undefined`: decided by the address */
+  grpcUseTls?: boolean;
   timeout: number;
   retry: RetryConfig;
   circuitBreaker: CircuitBreakerOptions;
@@ -116,18 +124,52 @@ export const DEFAULT_CONFIG = {
     successThreshold: 3,
     timeout: 30000,
   } satisfies CircuitBreakerConfig,
-  userAgent: "@spooled/sdk-nodejs/1.7.0",
+  userAgent: "@spooled/sdk-nodejs/1.8.0",
   autoRefreshToken: true,
 } as const;
 
 /** SDK version */
-export const SDK_VERSION = "1.7.0";
+export const SDK_VERSION = "1.8.0";
 
 /** API version prefix */
 export const API_VERSION = "v1";
 
 /** API base path */
 export const API_BASE_PATH = `/api/${API_VERSION}`;
+
+/**
+ * The options that were really set.
+ *
+ * `{ retry: { maxRetries: env.retries } }` with the variable unset passes the key
+ * with the value `undefined` (`null` from plain JavaScript). Spread over the
+ * defaults, that erased the default: no request was sent at all, or a timer ran
+ * without a pause.
+ */
+export function definedOptions<T extends object>(options?: T): Partial<T> {
+  return Object.fromEntries(
+    Object.entries(options ?? {}).filter(([, value]) => value != null),
+  ) as Partial<T>;
+}
+
+/**
+ * The address that `/api/v1/...` is appended to: without a trailing slash, and
+ * without an `/api` or `/api/v1` the caller already added. A path in front of
+ * the API (a reverse proxy prefix) stays.
+ */
+export function normalizeBaseUrl(url: string): string {
+  const parts = /^([a-z]+:\/\/[^/?#]*)([^?#]*)/i.exec(url.trim());
+  if (!parts) {
+    return url; // validateConfig() reports it
+  }
+  const [, origin, path] = parts;
+  return (
+    origin +
+    path
+      .replace(/\/+$/, "")
+      .replace(/\/api(\/v1)?$/i, "")
+      .replace(/\/+$/, "")
+  );
+}
 
 /**
  * Trim surrounding whitespace from a credential string and treat an
@@ -160,16 +202,18 @@ export function resolveConfig(options: SpooledClientConfig): ResolvedConfig {
   // Merge retry config
   const retry: RetryConfig = {
     ...DEFAULT_CONFIG.retry,
-    ...options.retry,
+    ...definedOptions(options.retry),
     // Allow shorthand overrides
-    ...(options.retries !== undefined && { maxRetries: options.retries }),
-    ...(options.retryDelay !== undefined && { baseDelay: options.retryDelay }),
+    ...definedOptions({
+      maxRetries: options.retries,
+      baseDelay: options.retryDelay,
+    }),
   };
 
   // Merge circuit breaker config
   const circuitBreaker: CircuitBreakerOptions = {
     ...DEFAULT_CONFIG.circuitBreaker,
-    ...options.circuitBreaker,
+    ...definedOptions(options.circuitBreaker),
   };
 
   // Build headers
@@ -180,12 +224,14 @@ export function resolveConfig(options: SpooledClientConfig): ResolvedConfig {
   };
 
   // Resolve base URL first
-  const baseUrl = options.baseUrl ?? DEFAULT_CONFIG.baseUrl;
+  const baseUrl = normalizeBaseUrl(options.baseUrl ?? DEFAULT_CONFIG.baseUrl);
 
   // Derive WebSocket URL from base URL if not explicitly set
   // Replace http(s):// with ws(s)://
   const derivedWsUrl = baseUrl.replace(/^http/, "ws");
-  const wsUrl = options.wsUrl ?? derivedWsUrl;
+  const wsUrl = options.wsUrl
+    ? normalizeBaseUrl(options.wsUrl)
+    : (options.wsUrl ?? derivedWsUrl);
 
   // Trim whitespace (including a stray trailing '\n') from every credential.
   // Node's `undici` fetch rejects `Authorization: Bearer <key>\n` with an
@@ -200,6 +246,7 @@ export function resolveConfig(options: SpooledClientConfig): ResolvedConfig {
     baseUrl,
     wsUrl,
     grpcAddress: options.grpcAddress ?? DEFAULT_CONFIG.grpcAddress,
+    grpcUseTls: options.grpcUseTls,
     timeout: options.timeout ?? DEFAULT_CONFIG.timeout,
     retry,
     circuitBreaker,
@@ -246,34 +293,34 @@ export function validateConfig(config: ResolvedConfig): void {
     throw new Error("baseUrl must start with http:// or https://");
   }
 
-  // Validate timeout
-  if (config.timeout <= 0) {
+  // Validate timeout. The comparisons here are written so that NaN fails them.
+  if (!(config.timeout > 0)) {
     throw new Error("timeout must be a positive number");
   }
 
   // Validate retry config
-  if (config.retry.maxRetries < 0) {
+  if (!(config.retry.maxRetries >= 0)) {
     throw new Error("retry.maxRetries must be non-negative");
   }
-  if (config.retry.baseDelay <= 0) {
+  if (!(config.retry.baseDelay > 0)) {
     throw new Error("retry.baseDelay must be positive");
   }
-  if (config.retry.maxDelay < config.retry.baseDelay) {
+  if (!(config.retry.maxDelay >= config.retry.baseDelay)) {
     throw new Error("retry.maxDelay must be >= retry.baseDelay");
   }
-  if (config.retry.factor < 1) {
+  if (!(config.retry.factor >= 1)) {
     throw new Error("retry.factor must be >= 1");
   }
 
   // Validate circuit breaker config
   if (config.circuitBreaker.enabled) {
-    if (config.circuitBreaker.failureThreshold <= 0) {
+    if (!(config.circuitBreaker.failureThreshold > 0)) {
       throw new Error("circuitBreaker.failureThreshold must be positive");
     }
-    if (config.circuitBreaker.successThreshold <= 0) {
+    if (!(config.circuitBreaker.successThreshold > 0)) {
       throw new Error("circuitBreaker.successThreshold must be positive");
     }
-    if (config.circuitBreaker.timeout <= 0) {
+    if (!(config.circuitBreaker.timeout > 0)) {
       throw new Error("circuitBreaker.timeout must be positive");
     }
   }

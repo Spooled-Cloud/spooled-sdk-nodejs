@@ -1,5 +1,5 @@
 /**
- * SSE client reconnect lifecycle (SDKNP-15, SDKNP-23).
+ * SSE client reconnect lifecycle.
  *
  * The client uses the global EventSource when one exists, so a fake installed
  * on globalThis stands in for the server end of the stream.
@@ -232,27 +232,39 @@ describe("SseRealtimeClient reconnect lifecycle", () => {
     expect(client.getState()).toBe("reconnecting");
   });
 
-  it("forces a fresh token only after the server rejected it, not on every retry (SDKNP-23)", async () => {
+  it("forces a fresh token only after the server rejected it, not on every retry", async () => {
     const { client, tokenProvider } = makeClient({ maxReconnectAttempts: 10 });
     await connect(client);
-    expect(tokenProvider).toHaveBeenLastCalledWith(false);
+    expect(tokenProvider).toHaveBeenLastCalledWith(
+      false,
+      expect.any(AbortSignal),
+    );
 
     // Plain drop: reuse the cached token.
     last().fail();
     await vi.advanceTimersByTimeAsync(200);
-    expect(tokenProvider).toHaveBeenLastCalledWith(false);
+    expect(tokenProvider).toHaveBeenLastCalledWith(
+      false,
+      expect.any(AbortSignal),
+    );
     last().open();
 
     // 401 from the server: the next connect forces a new token.
     last().fail(401);
     await vi.advanceTimersByTimeAsync(400);
-    expect(tokenProvider).toHaveBeenLastCalledWith(true);
+    expect(tokenProvider).toHaveBeenLastCalledWith(
+      true,
+      expect.any(AbortSignal),
+    );
     last().open();
 
     // And only once.
     last().fail();
     await vi.advanceTimersByTimeAsync(800);
-    expect(tokenProvider).toHaveBeenLastCalledWith(false);
+    expect(tokenProvider).toHaveBeenLastCalledWith(
+      false,
+      expect.any(AbortSignal),
+    );
   });
 
   it("authenticates a platform EventSource with the token query param, not fetch", async () => {
@@ -275,10 +287,10 @@ describe("SseRealtimeClient reconnect lifecycle", () => {
     client.disconnect();
 
     const job = makeClient();
-    await connect(job.client, { jobId: "job/1" });
+    await connect(job.client, { jobId: "job 1" });
     expect(last().url).toBe(
       "https://api.spooled.cloud/api/v1/events/jobs/" +
-        `${encodeURIComponent("job/1")}?token=jwt`,
+        `${encodeURIComponent("job 1")}?token=jwt`,
     );
     expect(last().init).toBeUndefined();
     job.client.disconnect();
@@ -293,12 +305,12 @@ describe("SseRealtimeClient reconnect lifecycle", () => {
       wsUrl: "ws://127.0.0.1:9",
     });
 
-    const connecting = client.connect({ jobId: "job/1" });
+    const connecting = client.connect({ jobId: "job 1" });
     await vi.advanceTimersByTimeAsync(0);
     expect(packageSources).toHaveLength(1);
     const src = packageSources[0];
     expect(src.url).toBe(
-      `http://127.0.0.1:9/api/v1/events/jobs/${encodeURIComponent("job/1")}`,
+      `http://127.0.0.1:9/api/v1/events/jobs/${encodeURIComponent("job 1")}`,
     );
     expect(src.url).not.toContain("token=");
 
@@ -313,6 +325,7 @@ describe("SseRealtimeClient reconnect lifecycle", () => {
       globalThis.fetch = previousFetch;
     }
     expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:9/events", {
+      redirect: "manual",
       headers: {
         Accept: "text/event-stream",
         Authorization: "Bearer jwt",

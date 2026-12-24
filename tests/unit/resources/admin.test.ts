@@ -59,7 +59,7 @@ describe("AdminResource", () => {
     expect(res.total).toBe(0);
   });
 
-  it("works on an admin-only client built with just adminKey (SDKNP-28)", async () => {
+  it("works on an admin-only client built with just adminKey", async () => {
     let adminHeader: string | null = null;
     let authHeader: string | null = "unset";
     server.use(

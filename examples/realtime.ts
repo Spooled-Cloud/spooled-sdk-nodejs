@@ -46,15 +46,13 @@ async function main() {
   realtime.on("job.failed", (data) => {
     console.log(`\n❌ Job failed: ${data.jobId}`);
     console.log(`   Error: ${data.error}`);
-    console.log(`   Will retry: ${data.willRetry}`);
   });
 
-  realtime.on("queue.paused", (data) => {
-    console.log(`\n⏸️  Queue paused: ${data.queueName}`);
-  });
-
-  realtime.on("queue.resumed", (data) => {
-    console.log(`\n▶️  Queue resumed: ${data.queueName}`);
+  // Tells what comes after a failure: "pending" (another try) or "deadletter"
+  realtime.on("job.status_changed", (data) => {
+    console.log(
+      `\n🔄 Job ${data.jobId}: ${data.oldStatus} → ${data.newStatus}`,
+    );
   });
 
   // Connect to the server
@@ -70,11 +68,13 @@ async function main() {
   console.log("Listening for events. Press Ctrl+C to stop.\n");
 
   // Handle graceful shutdown
-  process.on("SIGINT", () => {
+  process.once("SIGINT", () => {
     console.log("\nDisconnecting...");
     realtime.disconnect();
-    process.exit(0);
   });
 }
 
-main().catch(console.error);
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

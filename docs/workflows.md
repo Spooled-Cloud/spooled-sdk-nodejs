@@ -174,7 +174,7 @@ const workflow = await client.workflows.create({
 
 ```typescript
 const workflow = await client.workflows.create({
-  name: "CI/CD Pipeline",
+  name: "Build and Deploy",
   jobs: [
     // Stage 1: Build
     { key: "checkout", queueName: "ci", payload: { repo: "github.com/..." } },
@@ -223,9 +223,9 @@ console.log("Workflow status:", status.status);
 
 console.log("Jobs:");
 for (const job of jobs) {
-  // The API does not return a job's creation-time `key`; use the job ID, or
-  // map keys to IDs from the `jobIds` that workflows.create() returned.
-  console.log(`  ${job.id}: ${job.status}`);
+  // `key` is undefined for a workflow created before API 0.1.129
+  console.log(`  ${job.key ?? job.id}: ${job.status}`);
+  // 'pending' | 'scheduled' | 'processing' | 'completed' | 'deadletter' | ...
 }
 ```
 
@@ -255,7 +255,7 @@ await client.workflows.cancel(workflow.workflowId);
 When a job in a workflow fails:
 
 1. The failed job follows its retry policy
-2. If all retries exhausted, the job is marked `failed`
+2. If all retries are used up, the job goes to the dead letter queue (`deadletter`)
 3. Downstream dependent jobs are **not** started
 4. The workflow status becomes `failed`
 
@@ -338,26 +338,25 @@ await worker.start();
 
 ### Passing Data Between Jobs
 
-Job results are available to downstream jobs via the result field:
+A job does not receive the results of the jobs it depends on; it can ask for them. They are all finished
+when it starts:
 
 ```typescript
 // In the 'transform' job worker:
-worker.process<{ step: string; dependencies?: Record<string, string> }>(
-  async (ctx) => {
-    if (ctx.payload.step === "transform") {
-      // Get result from the 'extract' job
-      const extractJobId = ctx.payload.dependencies?.extract;
-      if (extractJobId) {
-        const extractJob = await client.jobs.get(extractJobId);
-        const extractedData = extractJob.result;
-
-        // Use the extracted data
-        return transformData(extractedData);
-      }
-    }
-  },
-);
+worker.process<{ step: string }>(async (ctx) => {
+  if (ctx.payload.step === "transform") {
+    const { dependencies } = await client.workflows.jobs.getDependencies(
+      ctx.jobId,
+    );
+    const [extract] = await Promise.all(
+      dependencies.map(({ jobId }) => client.jobs.get(jobId)),
+    );
+    return transformData(extract.result);
+  }
+});
 ```
+
+Results are kept for the retention time of your plan.
 
 ## Dynamic Workflow Building
 

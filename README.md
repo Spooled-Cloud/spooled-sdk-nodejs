@@ -63,6 +63,21 @@ const job = await client.jobs.get(id);
 console.log(`Status: ${job.status}`);
 ```
 
+### Browsers, Edge Runtimes and Small Bundles
+
+`SpooledClient` brings gRPC and realtime events along, which need Node.js modules. Where you only call the
+REST API, use the client from `@spooled/sdk/rest`: the same methods, nothing but `fetch`, and about 40 kB
+in a bundle:
+
+```typescript
+import { SpooledRestClient } from "@spooled/sdk/rest";
+
+const client = new SpooledRestClient({ accessToken });
+const queues = await client.queues.list();
+```
+
+Do not put an API key into a page: whoever opens it can read the key. Give it a short-lived access token.
+
 ## Documentation
 
 | Guide                                      | Description                         |
@@ -71,6 +86,7 @@ console.log(`Status: ${job.status}`);
 | [Configuration](docs/configuration.md)     | All configuration options           |
 | [Workers](docs/workers.md)                 | Job processing with SpooledWorker   |
 | [Workflows](docs/workflows.md)             | Building DAGs with job dependencies |
+| [Realtime Events](docs/realtime.md)        | WebSocket and SSE events            |
 | [gRPC](docs/grpc.md)                       | High-performance streaming          |
 | [Resources](docs/resources.md)             | Complete API reference              |
 
@@ -174,15 +190,16 @@ grace period. Handlers still running when it ends are aborted and failed with "W
 timeout". The worker deregisters last.
 
 If a job has `timeoutSeconds`, the worker aborts the handler (`ctx.signal`) when it runs longer,
-emits `job:timeout`, and fails the job with "Job timeout exceeded". The error text sent with a
-failure is always made acceptable to the API: empty becomes "Job failed", and text over 2048
-characters is truncated.
+emits `job:timeout`, and fails the job with "Job timeout exceeded". When the worker loses the job's
+lease (it was suspended, or cut off from the server, for longer than `leaseDuration`), it aborts the
+handler too and emits `job:lease_lost`: the job runs again elsewhere.
 
-`complete`, `fail` and both heartbeats are retried on network errors, timeouts and 5xx, because
-the server makes them idempotent. If an ack still fails after the retries the worker emits `error`.
+A finished job is reported until the server answers or its lease has ended, so a short outage costs
+neither the result nor a second run. A result that cannot be sent (a `BigInt`, or more than the server
+accepts) fails the job with that reason. What cannot be reported in time is an `error` event.
 
 Give any worker that restarts a stable `workerId` (1-128 chars, `[A-Za-z0-9._-]`). Registration then
-upserts a single row instead of minting a new UUID each start, which otherwise leaves the previous
+upserts a single row instead of using a new UUID each start, which otherwise leaves the previous
 registration counting against your plan's worker limit until the stale-worker reaper clears it
 (~2 minutes). Worker ids are global across all Spooled accounts, so an id another account already
 uses (such as `worker-1`) is rejected with HTTP 409. Build it from a prefix, the host name and a
@@ -249,7 +266,13 @@ realtime.on("job.completed", (data) => {
 
 await realtime.connect();
 await realtime.subscribe({ queueName: "my-queue" });
+
+// later
+realtime.disconnect();
 ```
+
+The connection comes back by itself after an outage, until you call `disconnect()`. Events,
+subscriptions and options: [Realtime Events](docs/realtime.md).
 
 ### Organization Management
 
@@ -303,11 +326,24 @@ API 0.1.122 added the events `job.deadlettered`, `job.retried`, `workflow.comple
 `workflow.failed`, and `format`, which sends each delivery as a chat message that a Slack, Discord
 or Teams (legacy Office 365 connector) incoming-webhook URL accepts as it is.
 
+Give the webhook a `secret` and check it where you receive the deliveries. Pass the raw body, not the
+parsed JSON:
+
+```typescript
+import { verifyWebhookSignature } from "@spooled/sdk";
+
+if (!verifyWebhookSignature(rawBody, request.headers, webhookSecret)) {
+  // answer 401: not from Spooled, or older than five minutes
+}
+```
+
+A complete receiver is in [Resources](docs/resources.md#receive-deliveries).
+
 The inbound side has a log too: `client.ingest.listDeliveries({ status, since, queueName })` lists
 the accepted requests to your custom webhook URL (`GET /webhooks/deliveries`, no payloads).
 
-After 20 consecutive failed deliveries a webhook is disabled automatically (`enabled: false`,
-`lastStatus: "auto_disabled"`) and stops receiving events until you turn it back on:
+After 20 consecutive failed deliveries (newer servers: that also span 24 hours) a webhook is disabled
+automatically (`enabled: false`, `lastStatus: "auto_disabled"`) and stops receiving events until you turn it back on:
 
 ```typescript
 await client.webhooks.update(webhookId, { enabled: true });
@@ -389,7 +425,8 @@ Email-based passwordless authentication:
 import { SpooledClient } from "@spooled/sdk";
 
 // Start email login flow
-await client.auth.startEmailLogin("user@example.com");
+await client.auth.startEmailLogin("user@example.com"); // sends a code
+const login = await client.auth.verifyEmail("user@example.com", "123456");
 // User receives email with login link
 
 // Check if email exists
@@ -612,7 +649,7 @@ import type {
 
 ## Development and releases
 
-CI (`.github/workflows/ci.yml`) runs these checks on Node 22 and 24 for every push to `main` and every pull request; the publish workflow runs them again on Node 22 before publishing. Run them locally before opening a pull request or tagging a release:
+CI (`.github/workflows/ci.yml`) runs these checks on Node 20, 22, 24 and 26 for every push to `main` and every pull request, and the packed package on Node 18 as well; the publish workflow runs them again on Node 22 before publishing. Run them locally before opening a pull request or tagging a release:
 
 ```bash
 npm ci
@@ -621,6 +658,7 @@ npm run typecheck
 npm run typecheck:examples
 npm run build
 npm test
+npm run test:package # installs the packed tarball into an empty project and uses it
 ```
 
 Production-safe API verification is separate and credentialed: `npm run verify:production`. Integration tests use `npm run test:integration` against a local or isolated test backend.

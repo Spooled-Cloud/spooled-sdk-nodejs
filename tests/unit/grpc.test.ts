@@ -372,7 +372,7 @@ describe("GrpcJobStatus", () => {
   });
 });
 
-describe("gRPC fail retry default (SDKNP-17)", () => {
+describe("gRPC fail retry default", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -422,7 +422,7 @@ describe("gRPC fail retry default (SDKNP-17)", () => {
 
   it("applies the same default to a fail sent on the ProcessJobs stream", () => {
     const write = vi.fn();
-    const stream = createProcessJobsStream({ write } as any);
+    const stream = createProcessJobsStream({ write, on: vi.fn() } as any);
     stream.send({
       fail: { jobId: "job_1", workerId: "w1", error: "x", leaseId: "l" },
     });
@@ -474,7 +474,7 @@ describe("gRPC fail retry default (SDKNP-17)", () => {
   });
 });
 
-describe("gRPC TLS detection (SDKNP-24)", () => {
+describe("gRPC TLS detection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });

@@ -86,7 +86,7 @@ async function startAndClaim(worker: SpooledWorker) {
   await vi.advanceTimersByTimeAsync(10); // first poll claims the job
 }
 
-describe("graceful stop drains (SDKNP-01)", () => {
+describe("graceful stop drains", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
@@ -131,6 +131,7 @@ describe("graceful stop drains (SDKNP-01)", () => {
         leaseId: "lease_1",
         result: { ok: true },
       }),
+      expect.anything(),
     );
     expect(fail).not.toHaveBeenCalled();
     // Deregister is LAST: re-queueing happens only for jobs still held.
@@ -157,6 +158,7 @@ describe("graceful stop drains (SDKNP-01)", () => {
     expect(fail).toHaveBeenCalledWith(
       "job_1",
       expect.objectContaining({ error: "downstream 500", leaseId: "lease_1" }),
+      expect.anything(),
     );
     expect(complete).not.toHaveBeenCalled();
     expect(calls.slice(-2)).toEqual(["fail", "deregister"]);
@@ -217,6 +219,7 @@ describe("graceful stop drains (SDKNP-01)", () => {
     expect(complete).toHaveBeenCalledWith(
       "job_late",
       expect.objectContaining({ leaseId: "lease_late" }),
+      expect.anything(),
     );
     expect(calls.slice(-2)).toEqual(["complete", "deregister"]);
   });
@@ -245,6 +248,7 @@ describe("graceful stop drains (SDKNP-01)", () => {
     expect(fail).toHaveBeenCalledWith(
       "job_1",
       expect.objectContaining({ error: "Worker shutdown timeout" }),
+      expect.anything(),
     );
     expect(calls.slice(-2)).toEqual(["fail", "deregister"]);
     expect(worker.getActiveJobCount()).toBe(0);
@@ -309,7 +313,7 @@ describe("graceful stop drains (SDKNP-01)", () => {
     await stopped;
   });
 
-  it("leaves no timer behind after a clean stop (SDKNP-19)", async () => {
+  it("leaves no timer behind after a clean stop", async () => {
     const { client } = makeClient();
     const worker = new SpooledWorker(client, options);
     const gate = deferred<{ ok: boolean }>();
@@ -357,7 +361,7 @@ describe("graceful stop drains (SDKNP-01)", () => {
     expect(calls.slice(-2)).toEqual(["fail", "deregister"]);
   });
 
-  it("reports the worker id on the stopped event (SDKNP-20)", async () => {
+  it("reports the worker id on the stopped event", async () => {
     const { client } = makeClient();
     const worker = new SpooledWorker(client, options);
     worker.process(async () => undefined);
@@ -374,7 +378,7 @@ describe("graceful stop drains (SDKNP-01)", () => {
   });
 });
 
-describe("job timeout (SDKNP-16)", () => {
+describe("job timeout", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
@@ -415,6 +419,7 @@ describe("job timeout (SDKNP-16)", () => {
         error: "Job timeout exceeded",
         leaseId: "lease_1",
       }),
+      expect.anything(),
     );
     expect(failed).toHaveBeenCalledWith(
       expect.objectContaining({ error: "Job timeout exceeded" }),
@@ -495,10 +500,11 @@ describe("failure text and ack errors", () => {
     expect(fail).toHaveBeenCalledWith(
       "job_1",
       expect.objectContaining({ error: "Job failed" }),
+      expect.anything(),
     );
   });
 
-  it("truncates an over-long failure message to 2048 characters", async () => {
+  it("truncates an over-long failure message to 4096 bytes", async () => {
     const { client, fail } = makeClient();
     const worker = new SpooledWorker(client, options);
     worker.process(async () => {
@@ -513,8 +519,8 @@ describe("failure text and ack errors", () => {
     const sent = (
       fail.mock.calls[0] as unknown as [string, { error: string }]
     )[1].error;
-    expect(sent).toHaveLength(2048);
-    expect(failed.mock.calls[0][0].error).toHaveLength(2048);
+    expect(sent).toHaveLength(4096);
+    expect(failed.mock.calls[0][0].error).toBe(sent);
   });
 
   it("emits an error event when an ack finally fails", async () => {
@@ -532,7 +538,7 @@ describe("failure text and ack errors", () => {
   });
 });
 
-describe("autoStart (SDKNP-21)", () => {
+describe("autoStart", () => {
   afterEach(() => vi.useRealTimers());
 
   it("does not turn a failed registration into an unhandled rejection", async () => {

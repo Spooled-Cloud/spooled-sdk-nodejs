@@ -158,7 +158,7 @@ async function main() {
   console.log("4. Creating Diamond Workflow...\n");
 
   const diamondWorkflow = await client.workflows.create({
-    name: "CI/CD Pipeline",
+    name: "Build and Deploy",
     jobs: [
       {
         key: "checkout",
@@ -371,4 +371,7 @@ function sleep(ms: number): Promise<void> {
 
 // Run the main example
 // To run the worker instead, call: runWorker().catch(console.error);
-main().catch(console.error);
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

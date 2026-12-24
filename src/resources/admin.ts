@@ -6,6 +6,7 @@
  */
 
 import type { HttpClient } from "../utils/http.js";
+import { idSegment } from "../utils/path.js";
 import type {
   AdminListOrganizationsParams,
   AdminOrganizationList,
@@ -75,7 +76,7 @@ export class AdminResource {
   /** GET /api/v1/admin/organizations/{id} */
   async getOrganization(id: string): Promise<AdminOrganizationDetail> {
     return this.http.get<AdminOrganizationDetail>(
-      `/admin/organizations/${id}`,
+      `/admin/organizations/${idSegment(id, "organization id")}`,
       {
         headers: this.headers(),
       },
@@ -87,9 +88,13 @@ export class AdminResource {
     id: string,
     params: AdminUpdateOrganizationParams,
   ): Promise<Organization> {
-    return this.http.patch<Organization>(`/admin/organizations/${id}`, params, {
-      headers: this.headers(),
-    });
+    return this.http.patch<Organization>(
+      `/admin/organizations/${idSegment(id, "organization id")}`,
+      params,
+      {
+        headers: this.headers(),
+      },
+    );
   }
 
   /** DELETE /api/v1/admin/organizations/{id}?hard_delete=true */
@@ -100,10 +105,13 @@ export class AdminResource {
     const qp:
       | Record<string, string | number | boolean | undefined>
       | undefined = params ? { hardDelete: params.hardDelete } : undefined;
-    await this.http.delete(`/admin/organizations/${id}`, {
-      headers: this.headers(),
-      params: qp,
-    });
+    await this.http.delete(
+      `/admin/organizations/${idSegment(id, "organization id")}`,
+      {
+        headers: this.headers(),
+        params: qp,
+      },
+    );
   }
 
   /** POST /api/v1/admin/organizations/{id}/api-keys */
@@ -112,7 +120,7 @@ export class AdminResource {
     params: AdminCreateApiKeyParams,
   ): Promise<AdminApiKeyResponse> {
     return this.http.post<AdminApiKeyResponse>(
-      `/admin/organizations/${orgId}/api-keys`,
+      `/admin/organizations/${idSegment(orgId, "organization id")}/api-keys`,
       params,
       {
         headers: this.headers(),
@@ -123,7 +131,7 @@ export class AdminResource {
   /** POST /api/v1/admin/organizations/{id}/reset-usage */
   async resetUsage(orgId: string): Promise<void> {
     await this.http.post<void>(
-      `/admin/organizations/${orgId}/reset-usage`,
+      `/admin/organizations/${idSegment(orgId, "organization id")}/reset-usage`,
       undefined,
       {
         headers: this.headers(),

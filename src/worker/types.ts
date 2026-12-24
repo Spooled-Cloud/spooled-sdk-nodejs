@@ -17,8 +17,8 @@ export interface SpooledWorkerOptions {
    * Set this on any worker that restarts or redeploys: registration becomes an
    * upsert, so the process reuses one row instead of leaving the previous
    * registration to occupy the plan worker cap until the stale-worker reaper
-   * clears it (~2 minutes). Omit it and the server mints a UUID on every
-   * start. An id owned by a different organization is rejected with HTTP 409.
+   * clears it (~2 minutes). Omit it and every new `SpooledWorker` gets a UUID.
+   * An id owned by a different organization is rejected with HTTP 409.
    */
   workerId?: string;
   /** Worker hostname (default: auto-detected) */
@@ -27,13 +27,24 @@ export interface SpooledWorkerOptions {
   workerType?: string;
   /** Maximum concurrent jobs (1-100, default: 5) */
   concurrency?: number;
-  /** Polling interval in ms (default: 1000) */
+  /**
+   * Time between two claims in milliseconds (default: 1000). While the queue has
+   * more work than fits into one claim, the next one follows sooner, unless this
+   * is above 1000: raise it to slow the worker down.
+   */
   pollInterval?: number;
   /** Lease duration in seconds (5-3600, default: 30) */
   leaseDuration?: number;
-  /** Heartbeat interval as a fraction of lease duration (default: 0.5) */
+  /**
+   * Heartbeat interval as a fraction of lease duration (above 0, default: 0.5).
+   * 1 or more would renew a lease that has ended; 0.9 is used instead.
+   */
   heartbeatFraction?: number;
-  /** Whether to auto-start on construction (default: false) */
+  /**
+   * Whether to start on construction (default: false). Nobody can call
+   * `start()` again then, so registration is retried until it succeeds or the
+   * server refuses it for good; each failure is an `error` event.
+   */
   autoStart?: boolean;
   /** Worker version string */
   version?: string;
@@ -41,7 +52,8 @@ export interface SpooledWorkerOptions {
   metadata?: JsonObject;
   /**
    * Graceful shutdown timeout in ms (default: 30000): how long `stop()` lets
-   * running handlers finish before aborting and failing them.
+   * running handlers finish before aborting and failing them. Reporting them
+   * and deregistering may take up to 5 s more when the server does not answer.
    */
   shutdownTimeout?: number;
 }
@@ -74,12 +86,13 @@ export interface JobContext<TPayload = JsonValue> {
   maxRetries: number;
   /**
    * Abort signal. Aborted when the job exceeds its `timeoutSeconds`, when a
-   * stop outlives `shutdownTimeout`, or when this worker loses the lease
-   * (a heartbeat of 409 `LEASE_EXPIRED`, which is also how a lease mismatch
-   * is reported). NOT aborted merely because a stop was requested (the
-   * handler gets the grace period to finish and be acked). `signal.reason`
-   * carries the cause. A lost lease is not acked: the handler's later result
-   * is discarded, because the scheduler has already given the job away.
+   * stop outlives `shutdownTimeout`, or when this worker loses the lease: a
+   * heartbeat learns that the job is no longer this worker's, or none got
+   * through until the lease ended. NOT aborted merely because a stop was
+   * requested (the handler gets the grace period to finish and be acked).
+   * `signal.reason` carries the cause. The job's slot is given to the next job
+   * at once, so a handler that ignores the signal runs beside it, and its
+   * later result is discarded.
    */
   signal: AbortSignal;
   /** Log local job progress (0-100); backend progress persistence is not yet available. */
@@ -113,7 +126,8 @@ export type WorkerEvent =
   | "job:started"
   | "job:completed"
   | "job:failed"
-  | "job:timeout";
+  | "job:timeout"
+  | "job:lease_lost";
 
 /** Worker event data types */
 export interface WorkerEventData {
@@ -130,6 +144,18 @@ export interface WorkerEventData {
     willRetry: boolean;
   };
   "job:timeout": { jobId: string; queueName: string };
+  /**
+   * This worker no longer holds the job: it runs, or will run, somewhere else.
+   * The handler was aborted and this execution reports nothing.
+   */
+  "job:lease_lost": {
+    jobId: string;
+    queueName: string;
+    leaseId?: string | null;
+    /** The request that found out */
+    operation: "heartbeat" | "complete" | "fail";
+    error: Error;
+  };
 }
 
 /** Active job tracking */
@@ -137,7 +163,14 @@ export interface ActiveJob {
   readonly executionId: symbol;
   job: ClaimedJob;
   startedAt: Date;
-  heartbeatTimer?: ReturnType<typeof setInterval>;
+  heartbeatTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * When the lease ends at the earliest, on the monotonic clock in ms: its
+   * length after the request that granted or renewed it was sent.
+   */
+  leaseUntil?: number;
+  /** Ends the renewal of the lease that is under way */
+  renewal?: AbortController;
   /** Fires when the job exceeds its `timeoutSeconds` */
   timeoutTimer?: ReturnType<typeof setTimeout>;
   abortController: AbortController;
@@ -147,9 +180,8 @@ export interface ActiveJob {
    */
   settled?: boolean;
   /**
-   * Heartbeat returned 409 `LEASE_EXPIRED` (the lease timed out or the
-   * `lease_id` no longer matches). The scheduler has reclaimed the job, so
-   * this execution must not complete or fail it.
+   * The lease is gone and somebody else may run the job, so this execution must
+   * not complete or fail it.
    */
   leaseLost?: boolean;
   /** The complete/fail request for this execution, once started. */

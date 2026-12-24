@@ -8,4 +8,8 @@ export interface HealthResponse {
   version?: string | null;
   database: boolean;
   cache: boolean;
+  /** The gRPC server accepts calls */
+  grpc?: boolean;
+  /** The scheduler is running */
+  scheduler?: boolean;
 }

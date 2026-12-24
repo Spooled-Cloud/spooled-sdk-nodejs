@@ -30,6 +30,7 @@ describe("package exports", () => {
     expect(Object.keys(pkg.exports)).toEqual([
       ".",
       "./worker",
+      "./rest",
       "./package.json",
     ]);
   });

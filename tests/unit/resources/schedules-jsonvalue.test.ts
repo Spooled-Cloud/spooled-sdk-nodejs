@@ -25,27 +25,25 @@ describe("Schedules JSON values at runtime", () => {
 
   it("preserves array payload_template and tags on GET (no object coerce)", async () => {
     server.use(
-      http.get(
-        "https://api.spooled.cloud/api/v1/schedules/schedule_123",
-        () =>
-          HttpResponse.json({
-            id: "schedule_123",
-            organization_id: "org_123",
-            name: "Daily",
-            cron_expression: "0 0 9 * * *",
-            timezone: "UTC",
-            queue_name: "reports",
-            payload_template: ["a", "b"],
-            priority: 0,
-            max_retries: 3,
-            timeout_seconds: 300,
-            is_active: true,
-            run_count: 0,
-            tags: ["urgent"],
-            metadata: true,
-            created_at: "2024-01-01T00:00:00Z",
-            updated_at: "2024-01-01T00:00:00Z",
-          }),
+      http.get("https://api.spooled.cloud/api/v1/schedules/schedule_123", () =>
+        HttpResponse.json({
+          id: "schedule_123",
+          organization_id: "org_123",
+          name: "Daily",
+          cron_expression: "0 0 9 * * *",
+          timezone: "UTC",
+          queue_name: "reports",
+          payload_template: ["a", "b"],
+          priority: 0,
+          max_retries: 3,
+          timeout_seconds: 300,
+          is_active: true,
+          run_count: 0,
+          tags: ["urgent"],
+          metadata: true,
+          created_at: "2024-01-01T00:00:00Z",
+          updated_at: "2024-01-01T00:00:00Z",
+        }),
       ),
     );
 

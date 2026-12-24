@@ -261,6 +261,98 @@ describe("CircuitBreaker", () => {
   });
 });
 
+describe("attempts that overlap a state change", () => {
+  const config = {
+    enabled: true,
+    failureThreshold: 1,
+    successThreshold: 2,
+    timeout: 1000,
+  };
+  const down = () => Promise.reject(new ServerError("down"));
+
+  /** An attempt that ends when the test says so. */
+  function pending(breaker: CircuitBreaker) {
+    let resolve!: () => void;
+    let reject!: () => void;
+    const outcome = breaker.execute(
+      () =>
+        new Promise<string>((res, rej) => {
+          resolve = () => res("ok");
+          reject = () => rej(new ServerError("down"));
+        }),
+    );
+    outcome.catch(() => {});
+    return { outcome, resolve, reject };
+  }
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("lets no more attempts through half-open than it needs to close", async () => {
+    const breaker = new CircuitBreaker(config);
+    await breaker.execute(down).catch(() => {});
+    vi.advanceTimersByTime(1000);
+
+    const probes = [pending(breaker), pending(breaker)];
+    await expect(breaker.execute(down)).rejects.toBeInstanceOf(
+      CircuitBreakerOpenError,
+    );
+
+    probes[0].resolve();
+    await probes[0].outcome;
+    // One success is in, one probe is out: that is all it takes.
+    expect(breaker.isAllowed()).toBe(false);
+    probes[1].resolve();
+    await probes[1].outcome;
+    expect(breaker.getState()).toBe(CircuitState.CLOSED);
+  });
+
+  it("gives the place of a probe free when it ends without a verdict", async () => {
+    const breaker = new CircuitBreaker(config);
+    await breaker.execute(down).catch(() => {});
+    vi.advanceTimersByTime(1000);
+    for (let i = 0; i < 5; i++) {
+      await breaker
+        .execute(() => Promise.reject(new ValidationError("bad request")))
+        .catch(() => {});
+    }
+    expect(breaker.getState()).toBe(CircuitState.HALF_OPEN);
+    expect(breaker.isAllowed()).toBe(true);
+  });
+
+  it("is not kept open by failures that began before it opened", async () => {
+    const breaker = new CircuitBreaker(config);
+    const slow = pending(breaker);
+    await breaker.execute(down).catch(() => {});
+
+    vi.advanceTimersByTime(900);
+    slow.reject();
+    await slow.outcome.catch(() => {});
+    vi.advanceTimersByTime(100);
+    expect(breaker.getState()).toBe(CircuitState.HALF_OPEN);
+  });
+
+  it("is not reopened by them either", async () => {
+    const breaker = new CircuitBreaker(config);
+    const slow = pending(breaker);
+    await breaker.execute(down).catch(() => {});
+    vi.advanceTimersByTime(1000);
+    expect(breaker.getState()).toBe(CircuitState.HALF_OPEN);
+    slow.reject();
+    await slow.outcome.catch(() => {});
+    expect(breaker.getState()).toBe(CircuitState.HALF_OPEN);
+  });
+
+  it("reopens when a retry is the probe that fails", async () => {
+    const breaker = new CircuitBreaker(config);
+    const call = {};
+    await breaker.execute(down, call).catch(() => {});
+    vi.advanceTimersByTime(1000);
+    await breaker.execute(down, call).catch(() => {});
+    expect(breaker.getState()).toBe(CircuitState.OPEN);
+  });
+});
+
 describe("rate-limit 429s and the breaker", () => {
   const config = {
     enabled: true,

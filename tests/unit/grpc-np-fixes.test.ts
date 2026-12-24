@@ -1,10 +1,10 @@
 /**
  * gRPC quota code, queue stats as numbers, and quiet client-side cancel.
  *
- * NP-8: a plan cap over gRPC (RESOURCE_EXHAUSTED "... limit reached") carried
- * code RATE_LIMIT_EXCEEDED, so `error.code === "QUOTA_EXCEEDED"` missed it.
- * NP-14: GetQueueStats counters (int64, loader `longs: String`) came back as
- * strings. NP-13: aborting a stream threw `1 CANCELLED: Cancelled on client`.
+ * A plan cap over gRPC (RESOURCE_EXHAUSTED "... limit reached") carried code
+ * RATE_LIMIT_EXCEEDED, so `error.code === "QUOTA_EXCEEDED"` missed it.
+ * GetQueueStats counters (int64, loader `longs: String`) came back as strings.
+ * Aborting a stream threw `1 CANCELLED: Cancelled on client`.
  */
 
 /* eslint-disable no-unused-vars -- TS function-type parameter names */

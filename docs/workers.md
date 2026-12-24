@@ -47,13 +47,13 @@ const worker = new SpooledWorker(client, {
   queueName: "my-queue",
 
   // Concurrency
-  concurrency: 10, // Max parallel jobs (default: 5)
+  concurrency: 10, // Max parallel jobs, 1-100 (default: 5)
 
   // Polling
-  pollInterval: 1000, // Poll every N ms (default: 1000)
+  pollInterval: 1000, // Ask for jobs every N ms (default: 1000); more slows the worker down, see Polling
 
   // Lease Management
-  leaseDuration: 30, // Lease duration in seconds (default: 30)
+  leaseDuration: 30, // Lease duration in seconds, 5-3600 (default: 30)
   heartbeatFraction: 0.5, // Heartbeat at 50% of lease (default: 0.5)
 
   // Lifecycle
@@ -75,13 +75,31 @@ const worker = new SpooledWorker(client, {
 
 The runtime captures each claimed execution's immutable `leaseId` and echoes it on heartbeat, completion, and failure. If the same job is reclaimed, an older handler cannot settle or clean up the replacement lease.
 
+An option that is `undefined` keeps its default. One that cannot work (`concurrency: 0`, a lease the API
+does not accept, `NaN`) throws in the constructor.
+
+### Polling
+
+The worker asks for as many jobs as it has free slots, every `pollInterval`. When a claim is filled
+completely, there is probably more work: the next claim then follows as soon as half of the slots are
+free, at most ten times a second. After failed claims it waits longer, up to 10 seconds (or
+`pollInterval`, if that is longer), and for as long as a `Retry-After` header asks.
+
+The worker hurries only while there is room for it. It keeps to `pollInterval`, whatever waits in the queue:
+
+- when `pollInterval` is above the default of 1000. Raise it to slow a worker down: it then runs at most
+  `concurrency` jobs per interval;
+- while less than half of the rate limit is left (`X-RateLimit-Remaining` of the last answer), because
+  everything that uses your organization's API keys shares it;
+- for 30 seconds after a claim was answered with a 429.
+
 ### Stable Worker IDs
 
 Set `workerId` on any worker that restarts or redeploys. It must be 1-128 characters from
 `[A-Za-z0-9._-]`, and it makes registration an upsert: the process reuses a single worker row, and
 re-registering an id you already own is not charged against the plan worker cap.
 
-Leave it unset and the server mints a fresh UUID on every start, so each restart leaves the previous
+Leave it unset and every new `SpooledWorker` registers under a fresh UUID, so each restart leaves the previous
 registration counting against the cap until the stale-worker reaper clears it (~2 minutes). A worker
 that crash-loops on a tight plan can exhaust its own worker limit that way and start failing to
 register with HTTP 429.
@@ -131,7 +149,7 @@ interface JobContext {
   retryCount: number; // Current retry attempt (0-indexed)
   maxRetries: number; // Max retries configured
 
-  signal: AbortSignal; // Aborted on job timeout or shutdown timeout (not when a job is cancelled on the server)
+  signal: AbortSignal; // Aborted on job timeout, shutdown timeout or a lost lease (not when a job is cancelled on the server)
 
   // Local debug logging only: progress is NOT sent to the server or shown in the dashboard
   progress: (percent: number, message?: string) => Promise<void>;
@@ -205,7 +223,23 @@ worker.on("job:failed", ({ jobId, queueName, error, willRetry }) => {
     console.log("Will retry");
   }
 });
+
+worker.on("job:timeout", ({ jobId, queueName }) => {
+  console.warn(`Job ${jobId} ran longer than its timeoutSeconds`);
+});
+
+// This worker no longer holds the job, see Lost Leases
+worker.on("job:lease_lost", ({ jobId, operation, error }) => {
+  console.warn(`Lost job ${jobId} (${operation}): ${error.message}`);
+});
 ```
+
+Listen for `error`: it reports failed claims and results that could not be delivered. Without a
+listener the SDK prints them as a Node.js process warning (`SpooledWorkerWarning`), each at most once a
+minute.
+
+An error thrown by a listener, or the rejection of an async one, does not reach the worker or the
+process; it goes to the client's `debug` log.
 
 ### Removing Event Handlers
 
@@ -218,6 +252,20 @@ unsubscribe();
 // Or explicitly
 worker.off("job:completed", handler);
 ```
+
+## Starting
+
+`start()` registers the worker. While the server cannot be reached it is retried with the client's
+`retry` settings (three retries, about 7 seconds, by default); then `start()` rejects and an `error`
+event follows. You can call it again, also after `stop()`. When your plan allows no more workers it rejects
+at once, with a `RateLimitError` whose `isQuota` is true.
+
+With `autoStart: true` nobody can call it again, so the worker keeps trying until the server is there,
+with an `error` event for each failure, a worker limit of the plan included. It gives up only when the
+server refuses it for good, for example because of an invalid API key; the state is then `error`.
+
+When the server has no record of a running worker any more, the worker registers again under the same
+id.
 
 ## Graceful Shutdown
 
@@ -263,8 +311,14 @@ await worker.start();
 5. The worker heartbeat and each job's lease heartbeat keep running during the
    drain, so neither the worker nor a lease expires while handlers finish.
 6. Acks already in flight are awaited, then the worker deregisters last.
-   Deregistering returns every job the worker still holds to the queue, so it
-   must come after the acks.
+
+A server that does not answer cannot hold `stop()` up: it returns after `shutdownTimeout` and at most
+5 seconds more, and nothing of the worker keeps the process alive after that. A handler that ignores
+its signal can still do so itself.
+
+`stop()` may be called more than once, for example by a SIGTERM and a SIGINT handler: every call waits
+for the same drain. Called during `start()`, it ends the start, and `start()` resolves without having
+started the worker.
 
 ## Job Timeouts
 
@@ -284,22 +338,49 @@ worker.on("job:timeout", ({ jobId, queueName }) => {
 
 ## Delivery of Results
 
-`complete`, `fail` and both heartbeats are idempotent on the server (lease
-fenced), so the SDK retries them on network errors, timeouts, 5xx and 408 within
-the client's retry budget (`retry.maxRetries`). If an ack still fails after the
-retries, the worker emits `error` with the final error and the job runs again
-after its lease expires, so keep handlers idempotent.
+A finished job is reported until the server answers or the job's lease has ended. If the server is away
+for a moment, the result waits in the worker and the lease is renewed as soon as possible; the circuit
+breaker does not hold these requests back. If the answer to a report gets lost, the repeated request
+tells the worker so, and the job counts as completed (or failed) once.
+
+A report or renewal without an answer is sent again when half of the lease that is left has passed, at
+least 5 seconds. The first request stays open beside the second, because the server may only be slow: it
+ends with the lease, or after the client's `timeout` (30 seconds by default). A result that takes longer than
+that to upload needs a larger `timeout`; the lease is renewed meanwhile.
+
+A result that cannot be delivered at all fails the job, with the reason as its error: a value that has no
+JSON form (a `BigInt`, a cycle), or one the server refuses, for example because it is too large. A 500 may
+pass, so it counts as a refusal only when the server has answered with it for almost 30 seconds.
+
+If the server stays away until the lease has ended, the worker emits `error` (or `job:lease_lost`, when the
+handler is still running) and the job runs again, so keep handlers idempotent.
 
 The error text sent with a failure is always made acceptable to the API: an empty
-message becomes "Job failed" and a message over 2048 characters is truncated.
+message becomes "Job failed" and a message over 4096 bytes is cut and marked with
+`... [truncated]`.
+
+## Lost Leases
+
+A worker holds a job for `leaseDuration` seconds and renews that lease while the handler runs. It loses
+the job when no renewal gets through in that time: the process was blocked or suspended, or the network
+was gone. The server then gives the job to another worker.
+
+As soon as the worker knows, from an answer of the server or because the lease has run out by its own
+clock, it aborts `ctx.signal`, emits `job:lease_lost`, gives the slot to the next job and reports nothing
+for this one. A handler that ignores the signal runs on beside the new one, so for that time more than
+`concurrency` handlers can be running. The same holds after a job timeout. Pass `ctx.signal` on to
+whatever the handler waits for.
+
+A handler that blocks the event loop also blocks the renewal. Move long computations to a worker thread,
+or set a longer `leaseDuration`.
 
 ## Abort-Aware Processing
 
 Jobs receive an `AbortSignal` that the worker aborts itself. There is no server push: cancelling
 a job with `DELETE /jobs/{id}` only works on pending or scheduled jobs and does not abort a handler
 that is already running. The signal is aborted when
-the job exceeds its `timeoutSeconds` and when a stop outlives `shutdownTimeout`
-(see above), not when a stop is merely requested:
+the job exceeds its `timeoutSeconds`, when its lease is lost and when a stop outlives
+`shutdownTimeout` (see above), not when a stop is merely requested:
 
 ```typescript
 worker.process(async (ctx) => {
@@ -359,22 +440,26 @@ worker.process<{ userId: string; template: string }>(async (ctx) => {
 });
 ```
 
-### Retry vs No-Retry Errors
+### Errors That Should Not Be Retried
 
-By default, failed jobs are retried up to `maxRetries`. To prevent retries:
+Every failed job is retried until `maxRetries` is used up: the API has no way to fail a job for good on
+its first error, and the worker does not look at properties such as `retryable` on the error. If an
+attempt cannot succeed the next time, choose one of these:
 
-```typescript
-class NonRetryableError extends Error {
-  retryable = false;
-}
+- Return a result that says so. The job is completed and does not run again:
 
-worker.process(async (ctx) => {
-  if (!isValidPayload(ctx.payload)) {
-    throw new NonRetryableError("Invalid payload format");
-  }
-  // ...
-});
-```
+  ```typescript
+  worker.process(async (ctx) => {
+    if (!isValidPayload(ctx.payload)) {
+      return { rejected: "Invalid payload format" };
+    }
+    // ...
+  });
+  ```
+
+- Create jobs that must never run twice with `maxRetries: 0`. Their first failure puts them in the
+  dead-letter queue.
+- Process the queue over gRPC, where `Fail` takes `retry: false` (see [grpc.md](./grpc.md)).
 
 ## Worker State
 

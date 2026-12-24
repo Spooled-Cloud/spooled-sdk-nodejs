@@ -61,8 +61,9 @@ try {
 ## SDK gRPC Client (recommended)
 
 `@spooled/sdk` ships a typed gRPC client, `SpooledGrpcClient`, that loads the bundled proto, converts
-`payload` and `result` to and from `google.protobuf.Struct`, applies the client timeout as a
-deadline and maps gRPC status codes to the SDK's error classes.
+`payload` and `result` to and from `google.protobuf.Struct`, applies `timeout` as the deadline of every
+unary call and maps the status codes of unary calls to the SDK's error classes. `client.grpc` on a
+`SpooledClient` is the same client with the key, address and timeout of that one.
 
 ```typescript
 import { hostname } from "node:os";
@@ -71,6 +72,7 @@ import { SpooledGrpcClient } from "@spooled/sdk";
 const grpcClient = new SpooledGrpcClient({
   address: "grpc.spooled.cloud:443",
   apiKey: process.env.SPOOLED_API_KEY!,
+  timeout: 30_000, // per unary call; without it a call has no deadline
 });
 
 // No workerId: the server generates one and returns it. A stable workerId
@@ -128,29 +130,36 @@ for (const job of jobs) {
   and use the current `proto/spooled.proto`: it declares the field `optional`, so every protobuf
   library puts an explicit `false` on the wire.
 - **Omitted lease = 300 s.** `leaseDurationSecs` 0 or omitted uses the server default (300 s on
-  Spooled Cloud); otherwise 5-3600 s.
+  Spooled Cloud); otherwise 5-3600 s. `renewLease()` without `extensionSecs` keeps the length of the
+  current lease; older servers make it 300 s, so pass it if yours is longer.
 
 ### Payload and Result Are `google.protobuf.Struct`
 
 Over gRPC `payload` and `result` are `google.protobuf.Struct` messages, which limits them compared
-with REST (documented server limitation, BEGRPC-05):
+with REST (a limitation of the server):
 
 - **Only a JSON object travels.** A job whose payload is an array, string, number, boolean or `null`
   (possible over REST) arrives over gRPC as an empty object, and the SDK's `enqueue` types only
   accept an object.
 - **Numbers are doubles.** Integers at or above 2^53 lose precision over gRPC (REST keeps them):
-  send such ids as strings.
+  send such ids as strings. A `BigInt` is sent as its digits.
+- **Values are written as in JSON,** the same as over REST: a `Date` as its ISO string, an object with
+  `toJSON()` as what that returns, and `undefined` is left out.
+
+`scheduledAt` takes a `Date`, an ISO 8601 string or a `{ seconds, nanos }` timestamp.
 
 Use REST (`client.jobs.*`) for jobs that need non-object payloads or exact large integers.
 
-### Queue Stats and Stream Cancellation
+### Queue Stats
 
-- `queue.getQueueStats()` returns its int64 counters (`pending`, `processing`, `total`, ...) as
-  numbers. A counter above `Number.MAX_SAFE_INTEGER` would stay a decimal string, which is why the
-  type is `number | string`.
-- Cancelling a stream from the client, with `stream.cancel()` or the `signal` option, ends a
-  `for await` loop over `streamJobs()` (or `processJobs().receive()`) normally: nothing is thrown and
-  `onError` is not called. A `CANCELLED` status the client did not ask for is still thrown.
+`queue.getQueueStats()` returns its int64 counters (`pending`, `processing`, `total`, ...) as numbers. A
+counter above `Number.MAX_SAFE_INTEGER` would stay a decimal string, which is why the type is
+`number | string`.
+
+### Streams
+
+`queue.streamJobs()` gives you one job after the other: the server sends the next one when the job
+before it is settled.
 
 ```typescript
 const controller = new AbortController();
@@ -158,13 +167,30 @@ const stream = grpcClient.queue.streamJobs(
   { queueName: "emails", workerId },
   { signal: controller.signal },
 );
-process.on("SIGINT", () => controller.abort());
+process.once("SIGTERM", () => controller.abort());
 
 for await (const job of stream) {
   // handle the job, then complete or fail it with job.leaseId
 }
 // The loop ends here after abort(); no CANCELLED error is thrown.
 ```
+
+- **Leaving the loop cancels the call,** with `break`, `return` or an exception. Leave it before you
+  settle the job: as soon as that is done the server leases the next one to an open stream, and that job
+  then waits for its lease to end. Another loop over the same stream makes a new call, so you can take a few
+  jobs and come back.
+- Read a stream with one loop at a time. Two loops over the same stream both get every job.
+- `stream.cancel()`, the `signal` option and `grpcClient.close()` end the loop normally: nothing is thrown
+  and `onError` is not called. A `CANCELLED` status the client did not ask for is still thrown.
+- **A stream that fails throws the error of `@grpc/grpc-js`,** not a class of the SDK: `error.code` is the
+  number of the gRPC status, for example `status.UNAVAILABLE` (14) when the connection dropped. Open a
+  new stream then; the client reconnects by itself.
+- `onConnected` is called when the server has accepted the stream, `onError` when it fails, also while no
+  loop is reading it, and `onEnd` when it has ended.
+
+`queue.processJobs()` is a stream in both directions: `send()` requests, read the answers from
+`receive()`. Leaving a `receive()` loop keeps this stream open, and a later `receive()` goes on with the
+next answer; end it with `end()` or `cancel()`.
 
 ### Forward Compatibility
 
@@ -287,7 +313,7 @@ queueClient.Enqueue(
     maxRetries: 3,
   },
   metadata,
-  (error, response) => {
+  (error: any, response: any) => {
     if (error) {
       console.error("Enqueue failed:", error);
       return;
@@ -303,7 +329,7 @@ queueClient.Enqueue(
 ```typescript
 function enqueue(request: any): Promise<any> {
   return new Promise((resolve, reject) => {
-    queueClient.Enqueue(request, metadata, (error, response) => {
+    queueClient.Enqueue(request, metadata, (error: any, response: any) => {
       if (error) reject(error);
       else resolve(response);
     });
@@ -328,7 +354,7 @@ queueClient.Dequeue(
     leaseDurationSecs: 300,
   },
   metadata,
-  (error, response) => {
+  (error: any, response: any) => {
     if (error) {
       console.error("Dequeue failed:", error);
       return;
@@ -356,16 +382,18 @@ const stream = queueClient.StreamJobs(
   metadata,
 );
 
-stream.on("data", (job) => {
+stream.on("data", (job: any) => {
   console.log(`Received job: ${job.id}`);
   const payload = fromStruct(job.payload);
 
   processJob(job.id, payload)
-    .then((result) => completeJob(job.id, "worker-1", job.leaseId, result))
-    .catch((error) => failJob(job.id, "worker-1", job.leaseId, error.message));
+    .then((result: any) => completeJob(job.id, "worker-1", job.leaseId, result))
+    .catch((error: any) =>
+      failJob(job.id, "worker-1", job.leaseId, error.message),
+    );
 });
 
-stream.on("error", (error) => {
+stream.on("error", (error: any) => {
   console.error("Stream error:", error);
 });
 
@@ -394,12 +422,12 @@ Full duplex streaming on `QueueService.ProcessJobs`. Each request is one of `deq
 const call = queueClient.ProcessJobs(metadata);
 
 // Handle incoming jobs from server
-call.on("data", (response) => {
+call.on("data", (response: any) => {
   if (response.job) {
     console.log(`Received job: ${response.job.id}`);
 
     processJobAsync(response.job)
-      .then((result) => {
+      .then((result: any) => {
         // Send completion back to server
         call.write({
           complete: {
@@ -410,7 +438,7 @@ call.on("data", (response) => {
           },
         });
       })
-      .catch((error) => {
+      .catch((error: any) => {
         // Send failure back to server
         call.write({
           fail: {
@@ -442,7 +470,7 @@ call.write({
 // Worker heartbeats are a separate unary call: WorkerService.Heartbeat.
 
 // Handle stream events
-call.on("error", (error) => {
+call.on("error", (error: any) => {
   console.error("Stream error:", error);
 });
 
@@ -469,7 +497,7 @@ function completeJob(
         result: result ? toStruct(result) : undefined,
       },
       metadata,
-      (error, response) => {
+      (error: any, response: any) => {
         if (error) reject(error);
         else resolve();
       },
@@ -495,7 +523,7 @@ function failJob(
         retry: true,
       },
       metadata,
-      (error, response) => {
+      (error: any, response: any) => {
         if (error) reject(error);
         else resolve();
       },
@@ -524,7 +552,7 @@ function renewLease(
         extensionSecs: durationSecs,
       },
       metadata,
-      (error, response) => {
+      (error: any, response: any) => {
         if (error) reject(error);
         else resolve();
       },
@@ -553,7 +581,7 @@ async function processWithLeaseRenewal(job: any) {
 queueClient.GetQueueStats(
   { queueName: "emails" },
   metadata,
-  (error, response) => {
+  (error: any, response: any) => {
     if (error) {
       console.error("GetQueueStats failed:", error);
       return;
@@ -615,50 +643,35 @@ const queueClient = new spooled.QueueService(
 );
 ```
 
-### Connection Retry
+### Reconnecting
+
+A `@grpc/grpc-js` client reconnects by itself, with a growing delay. Make one and keep it: a unary call
+during an outage fails with `UNAVAILABLE` and can be repeated on the same client, and a stream has to be
+opened again. To wait until the server is there:
 
 ```typescript
-function createClientWithRetry(maxRetries = 5) {
-  let retries = 0;
-
-  function connect() {
-    const client = new spooled.QueueService(
-      "grpc.spooled.cloud:443",
-      grpc.credentials.createSsl(),
-    );
-
-    // Check connection health
-    client.waitForReady(Date.now() + 5000, (error) => {
-      if (error) {
-        if (retries < maxRetries) {
-          retries++;
-          console.log(`Connection failed, retry ${retries}/${maxRetries}`);
-          setTimeout(connect, 1000 * retries);
-        } else {
-          console.error("Max retries exceeded");
-        }
-      } else {
-        retries = 0;
-        console.log("Connected to gRPC server");
-      }
-    });
-
-    return client;
-  }
-
-  return connect();
-}
+queueClient.waitForReady(Date.now() + 5000, (error?: Error) => {
+  if (error) console.error("gRPC server not reachable:", error.message);
+  else console.log("Connected to gRPC server");
+});
 ```
 
 ## Full Streaming Worker Example
+
+This example uses `toStruct` and `fromStruct` from [Basic Setup](#basic-setup). The worker id has to be
+the same in every call: the server refuses to settle or renew a job for a worker that does not hold it.
 
 ```typescript
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 
+// Unique per process, and the same in all calls below
+const workerId = `emails-${process.pid}`;
+
 async function main() {
   // Load proto
-  const packageDefinition = protoLoader.loadSync("spooled.proto", {
+  const protoPath = "node_modules/@spooled/sdk/proto/spooled.proto";
+  const packageDefinition = protoLoader.loadSync(protoPath, {
     keepCase: false,
     longs: String,
     enums: String,
@@ -682,7 +695,7 @@ async function main() {
   const stream = client.StreamJobs(
     {
       queueName: "emails",
-      workerId: `worker-${process.pid}`,
+      workerId,
       leaseDurationSecs: 300,
     },
     metadata,
@@ -698,12 +711,14 @@ async function main() {
       client.RenewLease(
         {
           jobId: job.id,
-          workerId: `worker-${process.pid}`,
+          workerId,
           leaseId: job.leaseId,
           extensionSecs: 300,
         },
         metadata,
-        () => {},
+        (error: any) => {
+          if (error) console.error(`Renewal failed for ${job.id}:`, error);
+        },
       );
     }, 60000);
     activeJobs.set(job.id, renewalTimer);
@@ -715,12 +730,12 @@ async function main() {
       client.Complete(
         {
           jobId: job.id,
-          workerId: "worker-1",
+          workerId,
           leaseId: job.leaseId, // required by the server
           result: toStruct(result),
         },
         metadata,
-        (err) => {
+        (err: any) => {
           if (err) console.error(`Complete failed for ${job.id}:`, err);
           else console.log(`Completed: ${job.id}`);
         },
@@ -729,13 +744,13 @@ async function main() {
       client.Fail(
         {
           jobId: job.id,
-          workerId: "worker-1",
+          workerId,
           leaseId: job.leaseId, // required by the server
           error: error.message,
           retry: true, // false would dead-letter the job now
         },
         metadata,
-        (err) => {
+        (err: any) => {
           if (err) console.error(`Fail failed for ${job.id}:`, err);
           else console.log(`Failed: ${job.id}`);
         },
@@ -743,20 +758,26 @@ async function main() {
     } finally {
       clearInterval(activeJobs.get(job.id));
       activeJobs.delete(job.id);
+      closeWhenIdle();
     }
   });
 
-  stream.on("error", (error) => {
+  stream.on("error", (error: any) => {
+    if (stopping) return; // CANCELLED, from our own stream.cancel()
     console.error("Stream error:", error);
     process.exit(1);
   });
 
-  // Graceful shutdown
+  // Graceful shutdown: take no new job, finish the running one
+  let stopping = false;
+  const closeWhenIdle = () => {
+    if (stopping && activeJobs.size === 0) client.close();
+  };
   process.on("SIGTERM", () => {
     console.log("Shutting down...");
+    stopping = true;
     stream.cancel();
-    activeJobs.forEach((timer) => clearInterval(timer));
-    client.close();
+    closeWhenIdle();
   });
 }
 
@@ -772,7 +793,23 @@ main().catch(console.error);
 
 ## Self-Hosted gRPC
 
-For self-hosted deployments, configure the gRPC address to point to your server:
+For self-hosted deployments, point the SDK to your server. TLS is on unless the address is localhost; a
+server that speaks plain HTTP/2 on another host needs `grpcUseTls: false` (`useTls` on
+`SpooledGrpcClient`):
+
+```typescript
+import { SpooledClient } from "@spooled/sdk";
+
+const client = new SpooledClient({
+  apiKey: process.env.SPOOLED_API_KEY!,
+  baseUrl: "http://spooled.internal:8080",
+  grpcAddress: "spooled.internal:50051",
+  grpcUseTls: false, // the API key crosses the network unencrypted
+});
+```
+
+`SpooledGrpcClient` also takes `credentials` (a certificate authority of your own, for example) and
+`channelOptions` of `@grpc/grpc-js`. With `@grpc/grpc-js` directly:
 
 ```typescript
 // Self-hosted with TLS

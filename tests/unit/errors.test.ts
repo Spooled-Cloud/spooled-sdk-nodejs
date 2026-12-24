@@ -198,7 +198,25 @@ describe("Errors", () => {
     });
 
     it("should return true for TypeError (fetch network errors)", () => {
-      expect(isRetryableError(new TypeError("fetch failed"))).toBe(true);
+      for (const message of [
+        "fetch failed",
+        "Failed to fetch",
+        "NetworkError when attempting to fetch resource.",
+        "Load failed",
+        "terminated",
+      ]) {
+        expect(isRetryableError(new TypeError(message)), message).toBe(true);
+      }
+    });
+
+    it("should return false for a TypeError that is a mistake in the code", () => {
+      for (const message of [
+        "Do not know how to serialize a BigInt",
+        "Converting circular structure to JSON",
+        "Cannot read properties of undefined (reading 'fetch')",
+      ]) {
+        expect(isRetryableError(new TypeError(message)), message).toBe(false);
+      }
     });
   });
 

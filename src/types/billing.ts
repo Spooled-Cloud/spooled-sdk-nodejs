@@ -23,6 +23,18 @@ export interface BillingStatus {
   hasStripeCustomer: boolean;
 }
 
+export interface CreateCheckoutParams {
+  /** Plan to buy (default: the server's choice) */
+  plan?: "starter" | "pro" | (string & {});
+}
+
+export interface CreateCheckoutResponse {
+  /** Stripe Checkout page to send the user to */
+  url: string;
+  /** Checkout session id (`cs_...`) */
+  sessionId: string;
+}
+
 export interface CreateBillingPortalParams {
   /** Return URL after exiting the portal */
   returnUrl: string;

@@ -2,6 +2,14 @@
 
 This is a complete reference for all SDK resources and their methods.
 
+Ids are checked before a request leaves: one that is empty, is `.` or `..`, or contains a slash, a
+backslash, `?`, `#`, `%` or a control character throws a `ValidationError` with code
+`INVALID_PATH_PARAMETER`, so an id taken from a request cannot reach another endpoint. Queue names are
+escaped.
+
+A field that the types mark as optional is `null` in most answers when it is not set, because the API
+sends it that way. Check with `value == null`, which covers `undefined` too.
+
 ## Jobs
 
 ### Create Job
@@ -96,13 +104,14 @@ const { id } = await client.jobs.retry("job_id");
 ### Boost Priority
 
 ```typescript
-await client.jobs.boostPriority("job_id", 10); // Add 10 to priority
+await client.jobs.boostPriority("job_id", 10); // Set the priority to 10 (-100 to 100)
 ```
 
 ### Get Statistics
 
 ```typescript
 const stats = await client.jobs.getStats();
+const emails = await client.jobs.getStats({ queueName: "emails" });
 // { pending, scheduled, processing, completed, failed, deadletter, cancelled, total }
 ```
 
@@ -133,7 +142,8 @@ const result = await client.jobs.bulkEnqueue({
 
 ```typescript
 const statuses = await client.jobs.batchStatus(["job_1", "job_2", "job_3"]);
-// { job_1: 'completed', job_2: 'processing', job_3: 'pending' }
+// [{ id: "job_1", status: "completed", queueName: "emails", ... }, ...]
+// A job that does not exist is left out.
 ```
 
 ### Claim Jobs (for workers)
@@ -148,7 +158,22 @@ const result = await client.jobs.claim({
 // Each claimed job may include leaseId, the fencing token for this execution.
 ```
 
-Send `leaseId` from the claimed job on complete, fail, and heartbeat. The API requires it: a call without it is a `ValidationError` (HTTP 422; since 2026-07, before that a 409), and a stale token is HTTP 409 with code `LEASE_EXPIRED`. `SpooledWorker` does this for you.
+Send `leaseId` from the claimed job on complete, fail, and heartbeat. The API requires it: a call without it is a `ValidationError` (HTTP 422; since 2026-07, before that a 409), and a stale token is HTTP 409 with code `LEASE_EXPIRED`, or HTTP 404 once the job went back to the queue (older versions of the API). `SpooledWorker` does this for you.
+
+The calls a worker makes (`jobs.claim`, `complete`, `fail` and `heartbeat`, `workers.register`,
+`heartbeat` and `deregister`) take options for the single call as their last argument:
+
+```typescript
+const controller = new AbortController();
+const { jobs } = await client.jobs.claim(
+  { queueName: "my-queue", workerId: "worker-1" },
+  {
+    signal: controller.signal, // abort() cancels the call, also while it waits for a retry
+    timeout: 5000, // per attempt, in ms (default: the client's timeout)
+    skipRetry: true, // send it once
+  },
+);
+```
 
 ### Complete Job
 
@@ -214,7 +239,7 @@ await client.jobs.dlq.purge({
 
 ```typescript
 const queues = await client.queues.list();
-// [{ queueName, enabled, defaultPriority, ... }]
+// [{ queueName, maxRetries, defaultTimeout, rateLimit, enabled }]
 ```
 
 ### Get Queue Config
@@ -240,7 +265,7 @@ await client.queues.updateConfig("my-queue", {
 ```typescript
 const stats = await client.queues.getStats("my-queue");
 // { queueName, pendingJobs, processingJobs, completedJobs24h, failedJobs24h,
-//   avgProcessingTimeMs, maxJobAgeSeconds, activeWorkers }
+//   deadletterJobs, avgProcessingTimeMs, maxJobAgeSeconds, activeWorkers }
 ```
 
 ### Pause Queue
@@ -287,6 +312,10 @@ const schedule = await client.schedules.create({
 
 ```typescript
 const schedules = await client.schedules.list();
+const active = await client.schedules.list({
+  queueName: "reports",
+  isActive: true,
+});
 ```
 
 ### Get Schedule
@@ -355,8 +384,8 @@ const status = await client.workflows.get("workflow_id");
 const jobs = await client.workflows.jobs.list("workflow_id");
 // status: { id, name, status, ... }
 // jobs: [{ id, workflowId, status, ... }]
-// The API does not return the `key` a job was created with, so `key` is
-// undefined; map keys to job IDs from `workflows.create()` (`jobIds`).
+// `key` is the one the job was created with (API 0.1.129+; undefined for
+// workflows created before that, see `jobIds` of `workflows.create()`).
 ```
 
 ### Cancel Workflow
@@ -383,6 +412,7 @@ const deps = await client.workflows.jobs.getDependencies("job_id");
 await client.workflows.jobs.addDependencies("job_id", {
   dependsOnJobIds: ["other_job_id"],
 });
+// { added, dependenciesMet } - getDependencies() returns the dependencies
 ```
 
 ---
@@ -445,11 +475,45 @@ await client.webhooks.update("webhook_id", { url: "https://new-target" });
 await client.webhooks.update("webhook_id", { enabled: true });
 ```
 
+### Receive Deliveries
+
+Spooled signs every delivery of a webhook that has a `secret`: `X-Spooled-Signature` is `sha256=` and the
+hex HMAC-SHA256 of `<X-Spooled-Timestamp>.<raw body>`. `verifyWebhookSignature()` checks it, and refuses a
+delivery that is more than five minutes old:
+
+```typescript
+import { createServer } from "node:http";
+import { verifyWebhookSignature } from "@spooled/sdk";
+
+const secret = process.env.SPOOLED_WEBHOOK_SECRET!;
+
+createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const rawBody = Buffer.concat(chunks);
+
+  if (!verifyWebhookSignature(rawBody, req.headers, secret)) {
+    res.writeHead(401).end();
+    return;
+  }
+  const { id, event, data } = JSON.parse(rawBody.toString());
+  console.log(id, event, data);
+  res.writeHead(200).end();
+}).listen(3000);
+```
+
+- Pass the body as it arrived. JSON that was parsed and written again has other bytes, so take it before a
+  body parser does (`express.raw({ type: "*/*" })` in Express).
+- The secret is the one of the webhook, not the webhook token of the organization. An empty secret never
+  matches, so a missing environment variable does not let anybody in.
+- A delivery can arrive more than once. `id` is the same in all attempts.
+
 ### Auto-Disable
 
 `webhook.failureCount` counts consecutive failed deliveries — once per delivery, not once per retry
 attempt — and a successful delivery resets it to 0, including a successful `retryDelivery()`. At 20
-the webhook is disabled automatically: `enabled` is `false` and `lastStatus` is `"auto_disabled"`.
+the webhook is disabled automatically (newer servers wait until the failures also span 24 hours):
+`enabled` is `false` and `lastStatus` is `"auto_disabled"`.
 No further events are delivered until it is re-enabled.
 
 ```typescript
@@ -550,7 +614,11 @@ await client.workers.deregister("worker_id");
 
 ```typescript
 const keys = await client.apiKeys.list();
-// Keys are masked (only last 4 chars shown)
+// [{ id, name, queues, rateLimit, isActive, lastUsed, ... }] - never the key itself
+
+// At most 100 at a time, newest first
+const page = await client.apiKeys.listPage({ limit: 50, offset: 50 });
+// { data, hasMore }
 ```
 
 ### Create Key
@@ -626,6 +694,19 @@ const { slug } = await client.organizations.generateSlug("My Company Name");
 
 ---
 
+### Confirm the Billing Address
+
+A confirmed billing address can sign in by email.
+
+```typescript
+await client.organizations.startBillingEmailVerification();
+// { status: "code_sent", emailSentTo: "b***@company.com" }
+await client.organizations.verifyBillingEmail("123456");
+// { status: "verified" }
+```
+
+---
+
 ## Billing
 
 ### Get Status
@@ -633,6 +714,13 @@ const { slug } = await client.organizations.generateSlug("My Company Name");
 ```typescript
 const status = await client.billing.getStatus();
 // { planTier, hasStripeCustomer, ... }
+```
+
+### Buy a Plan
+
+```typescript
+const checkout = await client.billing.createCheckout({ plan: "pro" });
+// { url, sessionId } - Redirect user to this Stripe Checkout URL
 ```
 
 ### Create Portal Session
@@ -676,22 +764,38 @@ const { accessToken } = await client.auth.refresh({ refreshToken });
 ### Get Current User
 
 ```typescript
-const user = await client.auth.me(); // Requires JWT token
+// On a client that signs in with an access token; with an API key the API answers 401
+const user = await jwtClient.auth.me();
 // { organizationId, ... }
 ```
 
 ### Logout
 
 ```typescript
-await client.auth.logout();
+// Ends the session (access and refresh token); also a 401 for a client with an API key
+await jwtClient.auth.logout();
 ```
 
 ### Email-Based Login
 
 ```typescript
-// Start email login flow (sends magic link)
-const result = await client.auth.startEmailLogin("user@example.com");
+// Sends a 6-digit code. A server that uses Cloudflare Turnstile also wants
+// the token of a solved challenge: startEmailLogin(email, { turnstileToken })
+await client.auth.startEmailLogin("user@example.com");
 // { message, emailSentTo }
+
+const result = await client.auth.verifyEmail("user@example.com", "123456");
+if (result.type === "login") {
+  console.log(result.accessToken, result.refreshToken);
+} else {
+  // No account for this address yet: make an organization
+  const { organization, apiKey } = await client.auth.completeSignup({
+    signupToken: result.signupToken,
+    name: "My Company",
+    slug: "my-company",
+  });
+  // IMPORTANT: 'apiKey' is only shown once!
+}
 
 const { exists, available, signupEnabled } =
   await client.auth.checkEmail("user@example.com");
@@ -716,7 +820,7 @@ const dashboard = await client.dashboard.get();
 
 ```typescript
 const health = await client.health.get();
-// { status, database, cache, timestamp }
+// { status, database, cache, grpc, scheduler }
 ```
 
 ### Readiness
@@ -762,14 +866,22 @@ const org = await client.admin.getOrganization("org_id");
 ```typescript
 await client.admin.updateOrganization("org_id", {
   planTier: "enterprise",
+  // The names inside customLimits are the API's own, in snake_case
+  customLimits: { max_jobs_per_day: 50_000, max_queues: null },
 });
 ```
+
+`customLimits` replaces single limits of the plan. Its names are not converted (`maxJobsPerDay` is a
+400). Counts, where `null` means no limit: `max_jobs_per_day`, `max_active_jobs`, `max_queues`,
+`max_workers`, `max_api_keys`, `max_schedules`, `max_workflows` and `max_webhooks`. Settings, where `null`
+keeps the plan's value: `max_payload_size_bytes`, `rate_limit_requests_per_second`, `rate_limit_burst`,
+`job_retention_days` and `history_retention_days`.
 
 ### Get Admin Stats
 
 ```typescript
 const stats = await client.admin.getStats();
-// { organizations, jobs, queues, ... }
+// { organizations, jobs, workers, system }
 ```
 
 ### Create API Key for Organization
@@ -810,6 +922,9 @@ const deliveries = await client.ingest.listDeliveries({
   limit: 50,
 });
 // [{ id, provider, eventType, matchedQueue, jobId, status, createdAt }]
+
+// The same with { data, hasMore }
+const page = await client.ingest.listDeliveriesPage({ limit: 50, offset: 50 });
 ```
 
 `GET /webhooks/deliveries` (API 0.1.122+) lists the accepted requests to the custom endpoint, newest

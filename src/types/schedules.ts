@@ -4,9 +4,14 @@
  * Types for schedule/cron-related operations.
  */
 
-import type { ScheduleRunStatus, JsonValue, ListParams } from "./common.js";
+import type {
+  JobStatus,
+  JsonValue,
+  ListParams,
+  ScheduleRunStatus,
+} from "./common.js";
 
-/** Full schedule model */
+/** Full schedule model. Optional fields are `null` when they are not set: check them with `== null`. */
 export interface Schedule {
   id: string;
   organizationId: string;
@@ -82,9 +87,20 @@ export interface UpdateScheduleParams {
   metadata?: JsonValue;
 }
 
-/** Parameters for listing schedules */
+/** Parameters for listing schedules. They come newest first. */
 export interface ListSchedulesParams extends ListParams {
-  /** Filter by organization ID */
+  /** Only schedules that make jobs in this queue */
+  queueName?: string;
+  /** Only active or only paused schedules */
+  isActive?: boolean;
+  /** @deprecated The API ignores it. */
+  orderBy?: string;
+  /** @deprecated The API ignores it. */
+  orderDir?: "asc" | "desc";
+  /**
+   * @deprecated The API ignores it: you always get the schedules of your own
+   * organization.
+   */
   organizationId?: string;
 }
 
@@ -103,4 +119,6 @@ export interface ScheduleRun {
   errorMessage?: string;
   startedAt: string;
   completedAt?: string;
+  /** Status of the job now; `null` when the run made none or it is gone */
+  jobStatus?: JobStatus | null;
 }

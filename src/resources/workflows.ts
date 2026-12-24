@@ -5,8 +5,9 @@
  */
 
 import type { HttpClient } from "../utils/http.js";
+import { idSegment } from "../utils/path.js";
 import { NotFoundError } from "../errors.js";
-import type { JsonObject } from "../types/common.js";
+import type { JsonObject, JsonValue } from "../types/common.js";
 import type {
   WorkflowResponse,
   CreateWorkflowParams,
@@ -128,7 +129,9 @@ export class WorkflowsResource {
    * Get a workflow by ID
    */
   async get(id: string): Promise<WorkflowResponse> {
-    const raw = await this.http.get<WorkflowGetPayload>(`/workflows/${id}`);
+    const raw = await this.http.get<WorkflowGetPayload>(
+      `/workflows/${idSegment(id, "workflow id")}`,
+    );
     return mapWorkflowGetResponse(raw);
   }
 
@@ -136,7 +139,9 @@ export class WorkflowsResource {
    * Cancel a workflow
    */
   async cancel(id: string): Promise<WorkflowResponse> {
-    return this.http.post<WorkflowResponse>(`/workflows/${id}/cancel`);
+    return this.http.post<WorkflowResponse>(
+      `/workflows/${idSegment(id, "workflow id")}/cancel`,
+    );
   }
 
   /**
@@ -146,7 +151,9 @@ export class WorkflowsResource {
    * Only workflows with status 'failed' can be retried.
    */
   async retry(id: string): Promise<WorkflowResponse> {
-    return this.http.post<WorkflowResponse>(`/workflows/${id}/retry`);
+    return this.http.post<WorkflowResponse>(
+      `/workflows/${idSegment(id, "workflow id")}/retry`,
+    );
   }
 
   // Workflow job operations (private implementations)
@@ -156,7 +163,7 @@ export class WorkflowsResource {
 
   private async listWorkflowJobs(workflowId: string): Promise<WorkflowJob[]> {
     const detail = await this.http.get<WorkflowDetailPayload>(
-      `/workflows/${workflowId}`,
+      `/workflows/${idSegment(workflowId, "workflow id")}`,
     );
     return mapWorkflowDetailJobs(detail);
   }
@@ -189,7 +196,9 @@ export class WorkflowsResource {
   private async getJobDependencies(
     jobId: string,
   ): Promise<JobWithDependencies> {
-    return this.http.get<JobWithDependencies>(`/jobs/${jobId}/dependencies`);
+    return this.http.get<JobWithDependencies>(
+      `/jobs/${idSegment(jobId, "job id")}/dependencies`,
+    );
   }
 
   private async addJobDependencies(
@@ -206,7 +215,7 @@ export class WorkflowsResource {
       dependenciesAdded?: number;
       dependenciesMet?: boolean;
     }>(
-      `/jobs/${jobId}/dependencies`,
+      `/jobs/${idSegment(jobId, "job id")}/dependencies`,
       {
         depends_on: dependsOn,
         ...(mode ? { dependency_mode: mode } : {}),
@@ -234,9 +243,12 @@ interface WorkflowDetailPayload {
 export interface WorkflowGetPayload {
   id?: string;
   name?: string;
+  description?: string | null;
   status?: WorkflowResponse["status"];
   createdAt?: string;
+  startedAt?: string | null;
   completedAt?: string;
+  metadata?: JsonObject | null;
   totalJobs?: number;
   completedJobs?: number;
   failedJobs?: number;
@@ -264,13 +276,16 @@ export function mapWorkflowGetResponse(
   return {
     id: String(raw.id ?? ""),
     name: String(raw.name ?? ""),
+    description: raw.description,
     status: raw.status ?? "pending",
     totalJobs,
     completedJobs,
     failedJobs,
     progressPercent,
     createdAt: String(raw.createdAt ?? ""),
+    startedAt: raw.startedAt,
     completedAt: raw.completedAt,
+    metadata: raw.metadata,
   };
 }
 
@@ -299,6 +314,7 @@ function mapWorkflowDetailJobs(detail: WorkflowDetailPayload): WorkflowJob[] {
       // earlier have none. Never fabricate "".
       ...(typeof job.key === "string" && job.key !== "" && { key: job.key }),
       queueName: String(job.queueName ?? job.queue ?? ""),
+      jobType: (job.jobType as string | undefined) ?? undefined,
       status: job.status as WorkflowJob["status"],
       payload: (job.payload as JsonObject) ?? {},
       result: (job.result as JsonObject | undefined) ?? undefined,
@@ -316,6 +332,10 @@ function mapWorkflowDetailJobs(detail: WorkflowDetailPayload): WorkflowJob[] {
       createdAt: String(job.createdAt ?? ""),
       startedAt: (job.startedAt as string | undefined) ?? undefined,
       completedAt: (job.completedAt as string | undefined) ?? undefined,
+      scheduledAt: (job.scheduledAt as string | undefined) ?? undefined,
+      failedAt: (job.failedAt as string | undefined) ?? undefined,
+      nextRetryAt: (job.nextRetryAt as string | undefined) ?? undefined,
+      metadata: (job.metadata as JsonValue | undefined) ?? undefined,
     };
   });
 }

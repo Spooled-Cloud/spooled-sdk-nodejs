@@ -9,7 +9,12 @@ import {
   validateConfig,
   DEFAULT_CONFIG,
   SDK_VERSION,
+  type SpooledClientConfig,
 } from "../../src/config.js";
+import { NotFoundError } from "../../src/errors.js";
+import { SpooledClient } from "../../src/client.js";
+import { SseRealtimeClient } from "../../src/realtime/sse.js";
+import { WebSocketRealtimeClient } from "../../src/realtime/websocket.js";
 
 describe("Config", () => {
   it("keeps runtime metadata synchronized with the package version", () => {
@@ -152,6 +157,178 @@ describe("Config", () => {
   // undici's fetch rejects `Authorization: Bearer <key>\n` with an opaque
   // `TypeError: HeaderValue`. Trimming at resolveConfig time keeps the fix
   // aligned with the Go / PHP / Python SDKs.
+  describe("options passed as undefined", () => {
+    it("keep their defaults", () => {
+      const config = resolveConfig({
+        apiKey: "sk_test_123",
+        retries: undefined,
+        retry: {
+          maxRetries: undefined,
+          baseDelay: undefined,
+          maxDelay: undefined,
+          factor: undefined,
+          jitter: undefined,
+        },
+        circuitBreaker: {
+          enabled: undefined,
+          failureThreshold: undefined,
+          successThreshold: undefined,
+          timeout: undefined,
+          isFailure: undefined,
+        },
+      });
+      expect(config.retry).toEqual(DEFAULT_CONFIG.retry);
+      expect(config.circuitBreaker).toEqual(DEFAULT_CONFIG.circuitBreaker);
+      expect(() => validateConfig(config)).not.toThrow();
+    });
+
+    it("null from plain JavaScript counts as undefined", () => {
+      const config = resolveConfig({
+        apiKey: "sk_test_123",
+        retry: { maxRetries: null as unknown as number },
+      });
+      expect(config.retry.maxRetries).toBe(3);
+    });
+  });
+
+  it.each([
+    ["timeout", { timeout: NaN }],
+    ["retry.maxRetries", { retries: NaN }],
+    ["retry.baseDelay", { retry: { baseDelay: NaN } }],
+    ["retry.maxDelay", { retry: { maxDelay: NaN } }],
+    ["retry.factor", { retry: { factor: NaN } }],
+    [
+      "circuitBreaker.failureThreshold",
+      { circuitBreaker: { failureThreshold: NaN } },
+    ],
+    [
+      "circuitBreaker.successThreshold",
+      { circuitBreaker: { successThreshold: NaN } },
+    ],
+    ["circuitBreaker.timeout", { circuitBreaker: { timeout: NaN } }],
+  ])("%s refuses a value that is not a number", (name, options) => {
+    const config = resolveConfig({ apiKey: "sk_test_123", ...options });
+    expect(() => validateConfig(config)).toThrow(name);
+  });
+
+  it("still accepts unlimited retries and a breaker that never opens", () => {
+    const config = resolveConfig({
+      apiKey: "sk_test_123",
+      retry: { maxRetries: Infinity, maxDelay: Infinity },
+      circuitBreaker: { failureThreshold: Infinity },
+    });
+    expect(() => validateConfig(config)).not.toThrow();
+  });
+
+  describe("base URL", () => {
+    const urls = (baseUrl: string, wsUrl?: string) => {
+      const config = resolveConfig({ apiKey: "sk_test_123", baseUrl, wsUrl });
+      return [config.baseUrl, config.wsUrl];
+    };
+
+    it.each([
+      ["https://api.example.com", "https://api.example.com"],
+      ["https://api.example.com/", "https://api.example.com"],
+      ["https://api.example.com:443//", "https://api.example.com:443"],
+      ["https://example.com/spooled", "https://example.com/spooled"],
+      ["https://example.com/spooled/", "https://example.com/spooled"],
+      // The SDK adds this path itself, so it does not count twice.
+      ["https://api.example.com/api/v1", "https://api.example.com"],
+      ["https://api.example.com/api/v1/", "https://api.example.com"],
+      ["https://api.example.com/api", "https://api.example.com"],
+      ["https://example.com/spooled/api/v1", "https://example.com/spooled"],
+      ["https://api.example.com/API/V1", "https://api.example.com"],
+      ["https://example.com/myapi", "https://example.com/myapi"],
+      ["https://api.example.com/?x=1#y", "https://api.example.com"],
+      ["http://localhost:8080/\n", "http://localhost:8080"],
+    ])("%s is used as %s", (given, used) => {
+      expect(urls(given)).toEqual([used, used.replace(/^http/, "ws")]);
+    });
+
+    it("treats an explicit wsUrl the same way", () => {
+      expect(
+        urls("https://api.example.com", "wss://live.example.com/rt/"),
+      ).toEqual(["https://api.example.com", "wss://live.example.com/rt"]);
+    });
+
+    it.each([
+      ["https://h.test/", "https://h.test"],
+      ["https://h.test/spooled/", "https://h.test/spooled"],
+      ["https://h.test/api/v1", "https://h.test"],
+    ])("REST, WebSocket and SSE of %s agree", async (baseUrl, prefix) => {
+      const requested: string[] = [];
+      const client = new SpooledClient({
+        apiKey: "sk_test_123",
+        baseUrl,
+        fetch: async (input) => {
+          requested.push(String(input));
+          return new Response("{}", {
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      });
+      await client.queues.list();
+      await client.health.liveness();
+      expect(requested).toEqual([
+        `${prefix}/api/v1/queues`,
+        `${prefix}/health/live`,
+      ]);
+
+      const options = { baseUrl, wsUrl: baseUrl, token: "t" };
+      const sse = new SseRealtimeClient(options) as unknown as {
+        buildSseUrl(): string;
+      };
+      expect(sse.buildSseUrl()).toBe(`${prefix}/api/v1/events`);
+      const ws = new WebSocketRealtimeClient(options) as unknown as {
+        buildWsUrl(): Promise<string>;
+      };
+      expect(await ws.buildWsUrl()).toBe(`${prefix}/api/v1/ws?token=t`);
+    });
+  });
+
+  describe("a path in baseUrl that does not lead to the API", () => {
+    const answering = (status: number, body: string, type = "text/plain") =>
+      ({
+        apiKey: "sk_test_123",
+        fetch: async () =>
+          new Response(body, { status, headers: { "Content-Type": type } }),
+      }) satisfies Partial<SpooledClientConfig>;
+    const notFound = JSON.stringify({ code: "NOT_FOUND", message: "No job" });
+
+    it.each([
+      ["another server", "404 page not found", "UNKNOWN_ERROR"],
+      ["the API itself", "No route matches this path", "NOT_FOUND"],
+    ])("is named in the error of %s", async (_n, message, code) => {
+      const ofApi = code === "NOT_FOUND";
+      const client = new SpooledClient({
+        ...answering(
+          404,
+          ofApi ? JSON.stringify({ code, message }) : message,
+          ofApi ? "application/json" : "text/plain",
+        ),
+        baseUrl: "https://h.test/v1",
+      });
+      const error = await client.jobs.get("j1").catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(NotFoundError);
+      expect(error).toMatchObject({ statusCode: 404, code });
+      expect((error as Error).message).toMatch(/baseUrl.*"\/v1"/);
+      expect((error as Error).message).toContain(message);
+    });
+
+    it.each([
+      ["the API itself says 404", "/v1", 404, notFound, "application/json"],
+      ["baseUrl has no path", "", 404, "404 page not found", "text/plain"],
+      ["something else is wrong", "/v1", 400, "bad request", "text/plain"],
+    ])("is not blamed when %s", async (_n, path, status, body, type) => {
+      const client = new SpooledClient({
+        ...answering(status, body, type),
+        baseUrl: `https://h.test${path}`,
+      });
+      const error = await client.jobs.get("j1").catch((e: unknown) => e);
+      expect((error as Error).message).not.toContain("baseUrl");
+    });
+  });
+
   describe("credential trimming", () => {
     it("trims trailing newline from apiKey", () => {
       const config = resolveConfig({ apiKey: "sp_test_abc\n" });

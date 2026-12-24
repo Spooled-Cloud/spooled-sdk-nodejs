@@ -18,6 +18,7 @@ const client = new SpooledClient({
   baseUrl: "https://api.spooled.cloud", // REST API base URL (default)
   wsUrl: "wss://api.spooled.cloud", // WebSocket URL for realtime (default: derived from baseUrl)
   grpcAddress: "grpc.spooled.cloud:443", // gRPC server address (default)
+  grpcUseTls: true, // TLS for gRPC (default: on, except for localhost)
   timeout: 30000, // Request timeout in ms (default: 30000)
 
   // === Retry Configuration ===
@@ -58,17 +59,14 @@ const client = new SpooledClient({
 
 ## Environment Variables
 
-The SDK reads these environment variables (useful for testing/development):
+The SDK does not read environment variables by itself: what you do not pass has its default. If you keep
+the settings in the environment, pass them on. These names are used in the examples:
 
 ```bash
-# Required
 SPOOLED_API_KEY=sp_live_your_api_key
-
-# Optional
 SPOOLED_API_URL=https://api.spooled.cloud
 SPOOLED_WS_URL=wss://api.spooled.cloud
 SPOOLED_GRPC_ADDRESS=grpc.spooled.cloud:443
-SPOOLED_TIMEOUT=30000
 SPOOLED_DEBUG=true
 ```
 
@@ -85,6 +83,8 @@ const client = new SpooledClient({
   debug: process.env.SPOOLED_DEBUG === "true",
 });
 ```
+
+An option that is `undefined`, like that of a variable that is not set, keeps its default.
 
 ## Self-Hosted Deployment
 
@@ -103,12 +103,18 @@ const client = new SpooledClient({
   // Only needed if WebSocket is on a different host
   wsUrl: "wss://spooled.your-company.com",
 
-  // gRPC address (optional - only if using gRPC workers)
+  // gRPC address (optional - only if using gRPC workers). TLS is on unless the
+  // address is localhost; set grpcUseTls: false for a server without it.
   grpcAddress: "grpc.your-company.com:443",
 });
 ```
 
 ### URL Derivation
+
+A path in `baseUrl` is kept, for an API behind a reverse proxy prefix:
+`https://example.com/spooled` sends requests to `https://example.com/spooled/api/v1/...`, and realtime
+connections as well. A trailing slash is ignored, and so is a trailing `/api` or `/api/v1`, which the
+SDK adds itself.
 
 If `wsUrl` is not explicitly set, it's automatically derived from `baseUrl`:
 
@@ -138,16 +144,22 @@ const client = new SpooledClient({
 The SDK uses exponential backoff with jitter to retry its own HTTP requests after transient failures. This is client-side and separate from job retries on the server, which use a fixed `2^n` second delay capped at 60 s (not configurable):
 
 ```
-delay = min(maxDelay, baseDelay * (factor ^ attempt)) * (1 + random * jitter)
+delay = min(maxDelay, baseDelay * factor ^ (attempt - 1)) + up to 25% jitter, never above maxDelay
 ```
 
-| Attempt | Base Delay | With Jitter (approx) |
-| ------- | ---------- | -------------------- |
-| 1       | 1000ms     | 1000-1500ms          |
-| 2       | 2000ms     | 2000-3000ms          |
-| 3       | 4000ms     | 4000-6000ms          |
-| 4       | 8000ms     | 8000-12000ms         |
-| 5       | 16000ms    | 16000-24000ms        |
+| Attempt | Without jitter | With jitter   |
+| ------- | -------------- | ------------- |
+| 1       | 1000ms         | 1000-1250ms   |
+| 2       | 2000ms         | 2000-2500ms   |
+| 3       | 4000ms         | 4000-5000ms   |
+| 4       | 8000ms         | 8000-10000ms  |
+| 5       | 16000ms        | 16000-20000ms |
+
+When a 429 or a 5xx response carries `Retry-After`, the SDK waits exactly that long, even beyond
+`maxDelay`, because an earlier request would be refused again. All waits the server asks for during one
+call may add up to `maxDelay * maxRetries` (90 seconds with the defaults, at least 5 seconds). Past
+that the call fails at once with the `RateLimitError` (`rateLimitInfo.retryAfter`) or `ServerError`
+(`retryAfter`), so you can schedule the work yourself.
 
 ### Retryable Errors
 
@@ -155,8 +167,8 @@ By default, these errors trigger retries:
 
 - Network errors (connection refused, DNS failures)
 - Timeout errors
-- 429 Too Many Requests (respects `Retry-After` header)
-- 5xx Server errors
+- 429 Too Many Requests (waits for `Retry-After`), but not a plan quota
+- 5xx Server errors (waits for `Retry-After` when present)
 
 Non-retryable errors:
 
@@ -165,6 +177,10 @@ Non-retryable errors:
 - 403 Forbidden
 - 404 Not Found
 - 409 Conflict
+- Redirects (code `REDIRECT`): they are not followed, because the credentials would go along to the
+  new address. The message names it; set `baseUrl` to the final address of the API.
+- A payload that cannot be written as JSON (a `BigInt`, a cycle): the `TypeError` is thrown before a
+  request is sent.
 
 ### Custom Retry Logic
 
@@ -217,9 +233,18 @@ const client = new SpooledClient({
 });
 ```
 
+While the circuit is half-open, at most `successThreshold` requests at a time test the API; the others
+are refused as if it were open.
+
+### Calls That Ignore the Circuit Breaker
+
+`jobs.complete()`, `jobs.fail()`, `jobs.heartbeat()` and `workers.heartbeat()` are always sent, and
+their outcome is not counted. They keep a job alive or report its result: refusing them for 30 seconds
+after a short outage would lose the lease of every running job and the result of every finished one.
+
 ### What Counts as a Failure
 
-Network errors, timeouts, 408 and 5xx responses count toward `failureThreshold`. Other 4xx
+One call counts once, however often it was retried. Network errors, timeouts, 408 and 5xx responses count toward `failureThreshold`. Other 4xx
 responses do not, and neither does any 429: a rate-limit 429 means "slow down for `Retry-After`
 seconds", which the retry layer already does, and a quota 429 is not retried at all. Before 1.4.0 a
 burst above the plan limit could open the breaker on rate-limit 429s and fail every call on the

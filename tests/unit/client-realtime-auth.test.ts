@@ -1,5 +1,5 @@
 /**
- * The realtime JWT must not replace the REST bearer (SDKNP-02).
+ * The realtime JWT must not replace the REST bearer.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";

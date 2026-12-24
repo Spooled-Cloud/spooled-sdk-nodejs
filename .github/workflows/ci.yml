@@ -20,13 +20,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22, 24]
+        node-version: [20, 22, 24, 26]
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Node
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: "npm"
@@ -46,5 +46,38 @@ jobs:
       - name: Build
         run: npm run build
 
+      # Once with coverage, which is where the thresholds of vitest.config.ts count
       - name: Test
-        run: npm test
+        run: npm run ${{ matrix.node-version == 22 && 'test:coverage' || 'test' }}
+
+      - name: Test the packed package
+        run: npm run test:package
+
+  # The test tools need Node.js 20. The package itself promises 18, so it is
+  # built with a newer version and used with that one.
+  node-18:
+    name: Node 18 (package only)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node to build
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Pack
+        run: |
+          npm ci
+          npm run build
+          npm pack --ignore-scripts
+
+      - name: Setup Node 18
+        uses: actions/setup-node@v7
+        with:
+          node-version: 18
+
+      - name: Test the packed package
+        run: node scripts/test-package.mjs --runtime-only spooled-sdk-*.tgz

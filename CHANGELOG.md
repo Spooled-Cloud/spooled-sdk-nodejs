@@ -7,6 +7,296 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-24
+
+A worker keeps its jobs and results through a short outage, notices every lost
+lease and stops when told to, a realtime connection lives until you end it, and an
+id from outside can no longer steer a call to another endpoint. Read "Security" and
+"Changed" before upgrading: redirects are an error now, a path in `baseUrl` counts,
+a backlog is worked off faster, and a realtime connection that was up reconnects
+until `disconnect()`, while a first `connect()` that fails is over.
+
+### Security
+
+- **An id can no longer send a call to another endpoint.** Ids went into the URL
+  as they were, so an application that passed on an id from its own users could
+  be made to call anything its key may call: `jobs.cancel("../queues/orders?delete_jobs=true#")`
+  deleted a queue with its jobs. Every method that takes an id now checks it
+  before a request leaves. An id that is empty, is `.` or `..`, or contains a
+  slash, a backslash, `?`, `#`, `%` or a control character is refused with a
+  `ValidationError` (code `INVALID_PATH_PARAMETER`); no id the API issues looks
+  like that. Queue names are escaped instead, so every existing name still
+  works; only an empty name, `.` and `..` are refused.
+- **Redirects are not followed any more.** On a redirect to another host, `fetch`
+  sent the `X-Admin-Key` and `X-Webhook-Token` headers along, and after a 301 or
+  302 a `POST` arrived as a `GET` without its body, so `jobs.create()` could
+  succeed without creating a job. A redirect is now a `SpooledError` with code
+  `REDIRECT` and a message that names the target. If your `baseUrl` redirects
+  (`http://` to `https://`, an old domain), set it to the final address.
+- **`withOptions()` does not mix two identities.** It copied every credential and
+  put the new one on top: `withOptions({ accessToken: tenantB })` kept tenant A's
+  refresh token, so after the first 401 the client of tenant B acted as tenant A,
+  and `withOptions({ apiKey })` on a client with a token kept using the token. A
+  new `apiKey` or `accessToken` now replaces the other credentials (`adminKey`
+  stays).
+
+- **Newer minimum versions of two packages**, because of advisories against the
+  older ones: `ws` 8.23.4 (denial of service by a server's frames:
+  GHSA-8862-65x6-997w, GHSA-25qv-j4h4-x525, GHSA-w7p6-25gg-jppr,
+  GHSA-rx28-c24h-x234 and earlier ones) and `@grpc/grpc-js` 1.14.6
+  (GHSA-f596-whhp-79r4, which concerns gRPC servers).
+
+### Added
+
+- `jobs.claim()`, `jobs.complete()`, `jobs.fail()`, `jobs.heartbeat()`,
+  `workers.register()`, `workers.heartbeat()` and `workers.deregister()` take an
+  optional last argument `{ signal, timeout, skipRetry }` (type `RequestOptions`).
+- **Worker event `job:lease_lost`** with `{ jobId, queueName, leaseId, operation, error }`:
+  this worker no longer holds the job, its handler was aborted, and the job runs
+  somewhere else. Until now a lost lease only showed in the debug log.
+- `ServerError.retryAfter` holds the `Retry-After` of a 5xx response.
+- `realtime.onStateChange((state, error) => ...)`: the listener also gets the error
+  that ended the connection, or kept it from opening.
+- Realtime options `retryInitialConnect`, and `WebSocket` for a WebSocket class of
+  your choice, such as that of the `ws` package.
+- Realtime: `on()` also takes `system.health`, `ping` and `error`, and every event
+  has its `timestamp` on the top level, as the types always said. The option
+  `fetch` of the client is used for SSE streams too. New guide: `docs/realtime.md`.
+- **`@spooled/sdk/rest`** with `SpooledRestClient`: the client without gRPC and
+  realtime, for a browser, an edge runtime or a small bundle (38 kB instead of
+  530 kB minified). It needs nothing but `fetch`. A `SpooledWorker` takes it too.
+- **`verifyWebhookSignature(rawBody, headers, secret)`** checks that a webhook
+  delivery comes from Spooled and is not older than five minutes.
+- Endpoints that had no method: `auth.verifyEmail()` and `auth.completeSignup()`,
+  without which `auth.startEmailLogin()` led nowhere,
+  `organizations.startBillingEmailVerification()` and `verifyBillingEmail()`,
+  `billing.createCheckout()`. `startEmailLogin()` takes a `turnstileToken`.
+- Filters: `jobs.getStats({ queueName })`, `schedules.list({ queueName, isActive })`,
+  `apiKeys.list({ limit, offset })`, `jobs.dlq.purge({ limit })`, and
+  `apiKeys.listPage()` and `ingest.listDeliveriesPage()` with `hasMore`: API keys
+  after the first 100 could not be reached.
+- Fields the API sends: `isSystem` of an API key, `queues` of a new one,
+  `deadletterJobs`, `grpc` and `scheduler` of the health answer, `scheduled` of the
+  dashboard, `billingEmailVerifiedAt`, `pendingBillingEmail`, `organization` of
+  `auth.me()`, `jobStatus` of a schedule run, `status` of a new workflow, the Stripe
+  fields of the admin API, and `expiresAt` for a workflow job.
+- `grpcUseTls` in the client options, for a gRPC server without TLS on another host.
+- gRPC: `scheduledAt` takes a `Date`, and `renewLease()` may leave out
+  `extensionSecs`, `jobs.heartbeat()` its `leaseDurationSecs`: the lease keeps its
+  length (older servers make it 300 seconds over gRPC).
+
+### Changed
+
+- **A realtime connection that was up reconnects until `disconnect()`.**
+  `maxReconnectAttempts` was 10 by default, so an outage of a few minutes left an
+  application without events and without an error. The default is no limit now; a
+  number you set still counts. The state `disconnected` therefore no longer follows
+  an outage (an SSE connection reported it after every failed try): a program that waits for it, to fall back to polling for example, has
+  to set `maxReconnectAttempts` or act on `reconnecting`.
+- **A first `connect()` that fails is over.** It rejected on both transports, but the
+  WebSocket went on in the background (up to 10 attempts), so a program that made a
+  new client for the next try had two connections in the end, and a script went on
+  running. Now nothing goes on, as it was with SSE, and the state is `disconnected`.
+  Set the new option `retryInitialConnect: true` to go on trying until
+  `disconnect()`.
+- **A credential that is refused ends the connection**: a login that is answered
+  with a 401 or 403, three new tokens in a row that are refused, or a token provider
+  that throws ten times in a row for another reason than an outage. The state is
+  `disconnected`, the state listener gets the error, and without a listener it is a
+  process warning (`SpooledRealtimeWarning`).
+- **Realtime delivers only what you subscribed to.** After the last `unsubscribe()`,
+  after a reconnect and for a `{ workerId }` or `{ scheduleId }` filter the server
+  sent every event of the organization, and all of them reached your listeners. The
+  client now applies the filters too. No event names a schedule, so a `scheduleId`
+  filter matches nothing; it is deprecated.
+- **SSE subscriptions add up.** With `type: "sse"` a second `subscribe()` silently
+  replaced the first, and `unsubscribe()` closed the connection whatever filter it
+  got. Every subscription is a stream of its own now.
+- **Leaving a gRPC job stream cancels it.** After `break`, `return` or an exception
+  in a `for await` over `streamJobs()` the stream stayed open, and the server went
+  on leasing jobs to it that nobody ran, until their leases ended and their retries
+  were used up. Another loop over the same stream makes a new call, so a program can
+  still take a few jobs and come back; `onConnected` and `onEnd` are called for each
+  call. A stream wrapped with `asyncIterableFromStream()` cannot do that: another
+  loop over it throws. `close()` ends open streams too. A `processJobs()` stream
+  stays open between two `receive()` loops, and what arrives in between is no longer
+  lost.
+- `onConnected` of a gRPC stream is called when the stream opens. It used to be
+  called when it ended, and never for `processJobs()`.
+- `disconnect()` while a realtime `connect()` is waiting makes it resolve, without a
+  connection. It used to stay pending for ever. After that a `subscribe()` over
+  SSE opens no stream until the next `connect()`.
+- **A path in `baseUrl` counts.** REST calls ignored it, so an API behind
+  `https://example.com/spooled` could not be reached. If your `baseUrl` has a path
+  that does not lead to the API, remove it; the error of a call that ends in a 404
+  there says so. A trailing `/api` or `/api/v1` is still ignored, because the SDK
+  adds it itself.
+- **A worker empties a full queue faster.** It claimed once per `pollInterval`, so
+  with the defaults it could not run more than 5 short jobs a second. When a claim
+  is filled completely, the next one now follows as soon as half of the slots are
+  free (at most ten a second), as long as at least half of the API's rate limit is
+  left and no claim ran into it in the last 30 seconds. A `pollInterval` above the
+  default of 1000 ms still slows the worker down as it always did. After failed
+  claims the worker waits longer, up to 10 seconds.
+- **`worker.start()` retries the registration** within the client's `retry`
+  settings before it rejects, about 7 seconds by default, and can be called again
+  after a failure or after `stop()`. With `autoStart: true` the worker keeps
+  trying until the server is there.
+- **Worker options are checked.** A `concurrency` outside 1 to 100 or a
+  `leaseDuration` outside 5 to 3600 (the API refused both on every call), a
+  `heartbeatFraction` of 0 or less and `NaN` throw in the constructor. A
+  `heartbeatFraction` of 1 or more, which renewed leases too late, counts as 0.9.
+- A worker `error` event without a listener is printed as a process warning
+  (`SpooledWorkerWarning`), each at most once a minute. It used to disappear.
+- A failure message is cut at 4096 bytes, the most the API stores, and marked with
+  `... [truncated]`, instead of at 2048 characters.
+- **`Retry-After` is waited for in full.** It used to be cut to
+  `retry.maxDelay` (30 s), so the retry went out while the limit still held, and
+  it was ignored on a 5xx. A 429 or 5xx is now retried after exactly the time the
+  server asked for. If that is more than all retries together may wait
+  (`maxDelay * maxRetries`, 90 s by default), the call fails at once instead of
+  retrying in vain. The exported `calculateDelay()` returns the value uncut too.
+- **The circuit breaker counts calls, not attempts.** One failed call with three
+  retries counted as four of the five failures that open it. While half-open it
+  lets at most `successThreshold` requests through at a time, where it let all of
+  them through, and a request that began before the circuit opened no longer
+  keeps it open longer.
+- **A call aborted through its `signal`** (`HttpClient`, and the calls above)
+  rejects with the signal's reason, an `AbortError` by default, instead of a
+  `NetworkError`, and does not count as a failure for the circuit breaker.
+- `isRetryableError()` is true for a `TypeError` only when `fetch` failed, not for
+  a mistake such as a `BigInt` in a payload.
+- Retry delays with jitter stay within `maxDelay` (they went up to 25% above it).
+
+### Fixed
+
+- **A short outage no longer costs every job its lease or its result.** Five
+  failed calls open the circuit breaker for 30 seconds, as long as the default
+  lease, and it also refused `complete`, `fail` and heartbeats in that time, with
+  the API long back. Those calls now always go out. The worker also keeps a
+  finished result, and repeats it until the server answers or the job's lease has
+  ended. A worker's `complete`, `fail` and job heartbeat go out a second time when
+  half of the lease that is left (at least 5 seconds) has passed without an answer.
+  The first one is not cut off by that: it ends with the lease or with the
+  client's `timeout`, so a large result on a slow line still arrives.
+- **A worker stops a job it has lost.** Once the job was back in the queue or with
+  another worker, the server answered heartbeats with 404, which the worker took
+  for a passing failure: the handler ran on beside the new one and kept its slot.
+  A 404 now counts as a lost lease, and so does a lease that ends without any
+  renewal getting through, for example because the network is gone.
+- **What a proxy answers while the API restarts is an outage.** Its 404, 403 or 502
+  page was taken for an answer of the API, so a finished job could end as failed. An
+  answer is the API's when it has the header `X-Api-Version`, or a body with a
+  `code` and a `message`. After any other one a worker repeats its request, so do
+  `jobs.complete()`, `jobs.fail()` and the heartbeats, and a realtime connection goes
+  on trying.
+- **A worker from `@spooled/sdk/worker` notices a lost lease.** Each bundle of
+  the package (root and `./worker`, ESM and CommonJS) carries its own copy of the
+  error classes, so an error thrown by a client from `@spooled/sdk` was not
+  recognised by a worker from `@spooled/sdk/worker`: the handler of a job that
+  another worker had taken over ran on, and its result was sent with the dead
+  lease. `instanceof` now works for every SDK error class whichever bundle made
+  the error, in your code too.
+- **A `complete` or `fail` whose answer got lost succeeds.** The SDK repeats the
+  request, and the server answers that the job is already settled; that answer
+  was thrown as a `ConflictError` or `NotFoundError`, and the worker emitted
+  `error` instead of `job:completed` or `job:failed`. After an attempt that never
+  got to the server (a 429, a refused connection) the same answer stays an error.
+- **A result that cannot be sent fails the job with the reason.** A `BigInt`, a
+  cycle, or more than the API accepts left the job `processing` until its lease
+  ended, and it ran again to the same end, up to `maxRetries` times.
+- A handler that throws a value without a text form, such as
+  `Object.create(null)`, no longer ends the process.
+- **`stop()` waits, and does not wait for ever.** A second call returned at once in
+  the middle of the drain, so `await worker.stop(); process.exit()` in two signal
+  handlers dropped running jobs. A call during `start()` was ignored, and the
+  worker went on to claim jobs. A server that did not answer held it up far beyond
+  `shutdownTimeout`; it now takes at most 5 seconds longer, and nothing of the
+  worker keeps the process alive afterwards.
+- A worker option passed as `undefined` keeps its default. An unset
+  `leaseDuration` sent heartbeats without a pause, an unset `pollInterval` claims.
+- A worker the server has no record of any more registers again under its id.
+- The rejection of an async event listener is no longer an unhandled rejection.
+- **`timeout` covers the whole answer.** It ended when the response headers
+  arrived, so a body that stalled blocked the call for minutes.
+- A trailing slash in `baseUrl` broke realtime connections, which asked for
+  `//api/v1/ws`.
+- **An option passed as `undefined` keeps its default** in `retry` and
+  `circuitBreaker`. `retry: { maxRetries: undefined }` made every call fail
+  without a request, and `circuitBreaker: { timeout: undefined }` kept an opened
+  breaker open for good. `NaN` is now refused with an error that names the option.
+- **`close()` also ends the realtime connections** the client made. They stayed
+  open and kept the process alive.
+- `withOptions()` keeps a custom `wsUrl`; it fell back to the address derived from
+  `baseUrl`.
+- An `accessToken` passed to the constructor is refreshed when its `exp` has
+  passed, instead of after a 401 on every first call, and `autoRefreshToken: false`
+  also holds for realtime connections.
+- **A WebSocket on Node.js 22 survives an outage.** The WebSocket built into that
+  version reports a refused connection in a way the client did not know: after one
+  failed reconnect it stayed `connecting` for good, and a first `connect()` to a
+  server that was away never ended. It does not say why the server refused it, so
+  the client then tries one new token.
+- **`disconnect()` ends a realtime connection at any moment.** After a failed
+  reconnect two attempts were planned at once, and one of them survived
+  `disconnect()`; one during `connect()` was undone when the token or the
+  connection arrived. With the `ws` package it also no longer waits for the other
+  side of a connection that is dead, which kept the process alive for minutes.
+- A realtime connection gets a new token after a 401 on every version of Node.js,
+  and after the server closed it because the token ran out. After a 403, which a
+  firewall can send too, it tries that once and not on every attempt.
+- A realtime connection that died without a word (a cable pulled, a server that
+  stands still) is noticed after a minute and replaced, and a `connect()` that gets
+  no answer ends after 30 seconds.
+- A state listener that throws no longer ends reconnecting, and with it the process.
+- An SSE stream does not follow a redirect, and an unknown job id in
+  `subscribe({ jobId })` is refused once instead of being asked for again and again.
+- **TypeScript projects that compile to CommonJS can import the package** with
+  `module` set to `node16` or `node18` (it was error TS1479), and
+  `@spooled/sdk/worker` with `moduleResolution: "node"`.
+- **A gRPC stream that fails before anybody reads it no longer ends the process.**
+  The loop gets the error when it starts, and `onError` hears of it at once.
+- **gRPC payloads and results arrive like over REST.** A `Date`, a `URL` and every
+  other object with `toJSON()` became `{}`, `undefined` became `null`, a function
+  its source text and `NaN` something other than `null`.
+- `grpc.queue.enqueue({ scheduledAt })` works with an ISO string, which was always
+  refused although the types allow it. A `Date` was sent as 1970, so the job ran at
+  once. A text that is no time is a `ValidationError`.
+- `workflows.get()` left out `description`, `startedAt` and `metadata`, and
+  `workflows.jobs.*` the times and tags of a job. The type of a job's status has
+  `"queued"` and `"running"`, which the API never sends, and not `"scheduled"` and
+  `"processing"`, which it does. It stays as it is, so that an exhaustive `switch`
+  still compiles; read the real names with `job.status as JobStatus`.
+- `timeout: Infinity` made every gRPC call fail. It means no deadline.
+- A gRPC method that the server does not know (`UNIMPLEMENTED`) is a `ServerError`
+  with `statusCode` 501, and a 501 is not worth a retry any more.
+- A payload that cannot be written as JSON throws its `TypeError` at once, not
+  after three retries, and does not count as a failure of the API.
+
+### Documentation
+
+- The types and examples name what the API really sends in realtime events. Events
+  that never come (`job.started`, `job.progress`, `queue.paused`, `queue.resumed`,
+  `schedule.triggered`, `heartbeat`) and fields that never do (`willRetry`, the
+  `hostname` of `worker.registered`) are marked as deprecated.
+- The webhook token of the organization does not sign the webhooks you receive, as
+  the comments of `getWebhookToken()` said: the `secret` of the webhook does.
+- `docs/configuration.md` said that the SDK reads environment variables; it does
+  not. `docs/workflows.md` read the results of earlier jobs from a payload field that
+  nobody fills. `docs/resources.md` described several answers that look different.
+- `dependencies` in the answer of `workflows.jobs.addDependencies()`, and
+  `organizationId`, `orderBy` and `orderDir` of `schedules.list()`, are deprecated:
+  the API neither sends nor reads them.
+- `docs/grpc.md`: the long worker example could never finish a job, because it
+  settled under another worker id than it claimed with. Stream errors are those of
+  `@grpc/grpc-js`, with the numeric status as `code`, not SDK classes.
+- `docs/workers.md` showed a `NonRetryableError` that the worker never looked at.
+  It now says how to end a job that must not run again, and describes polling,
+  starting and lost leases.
+- The keys inside `customLimits` of `admin.updateOrganization()` are the API's own
+  snake_case names; the type and `docs/resources.md` list them.
+- `docs/configuration.md` gave the wrong jitter for retry delays.
+
 ## [1.7.0] - 2026-11-16
 
 A plan quota or an over-size payload over gRPC carries the same error as over
@@ -575,7 +865,6 @@ fields several of these now read.
 - gRPC `enqueue` omits unset `maxRetries` / `timeoutSeconds` so proto-loader defaults do not force wire zeros.
 
 ### Added
-
 
 ## [1.0.37] - 2026-07-14
 

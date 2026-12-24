@@ -6,7 +6,7 @@
 
 import type { JsonObject } from "./common.js";
 
-/** Queue configuration */
+/** Queue configuration. Optional fields are `null` when they are not set: check them with `== null`. */
 export interface QueueConfig {
   id: string;
   organizationId: string;
@@ -36,6 +36,8 @@ export interface QueueStats {
   processingJobs: number;
   completedJobs24h: number;
   failedJobs24h: number;
+  /** Jobs of this queue in the dead letter queue */
+  deadletterJobs?: number;
   avgProcessingTimeMs?: number;
   maxJobAgeSeconds?: number;
   activeWorkers: number;

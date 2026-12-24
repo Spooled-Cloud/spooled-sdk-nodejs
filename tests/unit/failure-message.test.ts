@@ -1,12 +1,14 @@
 /**
- * Failure text coercion: the fail endpoint rejects empty or >2048 char text.
+ * Failure text coercion: the fail endpoint stores at most 4096 bytes.
  */
 
+import { Buffer } from "node:buffer";
 import { describe, it, expect } from "vitest";
 import {
   coerceFailureMessage,
   DEFAULT_FAILURE_MESSAGE,
-  MAX_FAILURE_MESSAGE_CHARS,
+  describeThrown,
+  MAX_FAILURE_MESSAGE_BYTES,
 } from "../../src/utils/failure.js";
 
 describe("coerceFailureMessage", () => {
@@ -22,30 +24,43 @@ describe("coerceFailureMessage", () => {
 
   it("passes ordinary text through unchanged", () => {
     expect(coerceFailureMessage("boom")).toBe("boom");
-    const exact = "x".repeat(MAX_FAILURE_MESSAGE_CHARS);
+    const exact = "x".repeat(MAX_FAILURE_MESSAGE_BYTES);
     expect(coerceFailureMessage(exact)).toBe(exact);
   });
 
-  it("truncates text over 2048 characters to exactly 2048", () => {
+  it("cuts longer text to 4096 bytes and says so", () => {
     const out = coerceFailureMessage("x".repeat(5000));
-    expect(out).toHaveLength(MAX_FAILURE_MESSAGE_CHARS);
+    expect(out).toHaveLength(MAX_FAILURE_MESSAGE_BYTES);
+    expect(out).toMatch(/^x+\.\.\. \[truncated\]$/);
   });
 
-  it("counts characters, not UTF-16 units, and never splits a surrogate pair", () => {
-    // 2000 astral characters = 4000 UTF-16 units but only 2000 characters:
-    // within the limit, so it must pass through intact.
-    const within = "😀".repeat(2000);
+  it.each(["é", "語", "😀"])("counts bytes and never splits %s", (char) => {
+    const size = Buffer.byteLength(char);
+    const within = char.repeat(Math.floor(MAX_FAILURE_MESSAGE_BYTES / size));
     expect(coerceFailureMessage(within)).toBe(within);
 
-    // 3000 astral characters are cut at 2048 whole characters.
-    const out = coerceFailureMessage("😀".repeat(3000));
-    expect(Array.from(out)).toHaveLength(MAX_FAILURE_MESSAGE_CHARS);
-    expect(out).toBe("😀".repeat(MAX_FAILURE_MESSAGE_CHARS));
-    // No lone surrogate left behind.
-    expect(out.isWellFormed()).toBe(true);
+    const out = coerceFailureMessage(within + char);
+    const bytes = Buffer.byteLength(out);
+    expect(bytes).toBeLessThanOrEqual(MAX_FAILURE_MESSAGE_BYTES);
+    expect(bytes).toBeGreaterThan(MAX_FAILURE_MESSAGE_BYTES - 4);
+    expect(out.replace("... [truncated]", "").replaceAll(char, "")).toBe("");
   });
 
   it("stringifies non-string input", () => {
     expect(coerceFailureMessage(42)).toBe("42");
+  });
+});
+
+describe("describeThrown", () => {
+  it.each([
+    [new Error("boom"), "boom"],
+    [new Error(""), "Job failed"],
+    ["just text", "just text"],
+    [{ code: 1 }, "[object Object]"],
+    [Symbol("s"), "Symbol(s)"],
+    [undefined, "undefined"],
+    [Object.create(null), "The handler threw a value that cannot be shown"],
+  ])("never throws (%#)", (thrown, text) => {
+    expect(describeThrown(thrown)).toContain(text);
   });
 });

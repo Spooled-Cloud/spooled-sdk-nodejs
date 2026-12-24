@@ -51,7 +51,13 @@ export interface AdminOrganizationDetail {
   planTier: string;
   billingEmail?: string | null;
   settings: JsonValue;
+  /** Keys in snake_case, see {@link AdminUpdateOrganizationParams.customLimits} */
   customLimits?: JsonValue | null;
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  stripeSubscriptionStatus?: string | null;
+  stripeCurrentPeriodEnd?: string | null;
+  stripeCancelAtPeriodEnd?: boolean | null;
   createdAt: string;
   updatedAt: string;
   usageInfo: OrganizationUsage;
@@ -63,7 +69,23 @@ export interface AdminUpdateOrganizationParams {
   planTier?: string;
   billingEmail?: string | null;
   settings?: JsonValue;
+  /**
+   * Limits that replace those of the plan. The keys are the API's own names in
+   * snake_case and are sent as they are, for example
+   * `{ max_jobs_per_day: 50000, max_queues: null }`; the API answers 400 for a
+   * name it does not know, `maxJobsPerDay` included.
+   *
+   * Counts, where `null` means no limit: `max_jobs_per_day`, `max_active_jobs`,
+   * `max_queues`, `max_workers`, `max_api_keys`, `max_schedules`,
+   * `max_workflows`, `max_webhooks`. Settings, where `null` keeps the plan's
+   * value: `max_payload_size_bytes`, `rate_limit_requests_per_second`,
+   * `rate_limit_burst`, `job_retention_days`, `history_retention_days`.
+   */
   customLimits?: JsonValue | null;
+  /** `null` removes it */
+  stripeCustomerId?: string | null;
+  /** `null` removes it */
+  stripeSubscriptionId?: string | null;
 }
 
 export interface AdminCreateOrganizationParams {

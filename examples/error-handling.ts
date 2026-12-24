@@ -113,4 +113,7 @@ async function main() {
   console.log("=== Error Handling Example Complete ===");
 }
 
-main().catch(console.error);
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

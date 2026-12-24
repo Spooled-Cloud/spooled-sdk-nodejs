@@ -5,464 +5,307 @@
  */
 
 import type {
-  RealtimeConnectionOptions,
   RealtimeEvent,
-  RealtimeEventType,
   SubscriptionFilter,
-  ConnectionState,
   WebSocketCommand,
 } from "./types.js";
-import { convertResponse } from "../utils/casing.js";
-import { parseApiJson } from "../utils/json.js";
-import { mapEventType } from "./event-map.js";
+import {
+  FinalError,
+  RealtimeConnection,
+  type ConnectAttempt,
+  type LinkEnd,
+  type RealtimeLink,
+} from "./connection.js";
+import { isApiAnswer, parseJson } from "../utils/api-answer.js";
+import { filterId, isServiceEvent, matchesFilter } from "./filter.js";
 
-/** Event handler type - simplified for internal use */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type EventHandler = (data: any) => void;
+/** Close code for an expired token or a revoked session or key. */
+const CLOSE_POLICY = 1008;
 
-/** Generic event handler */
-type GenericEventHandler = (event: RealtimeEvent) => void;
+/** How long the server gets to answer a close before the socket is dropped. */
+const CLOSE_GRACE_MS = 1000;
 
-/**
- * How long a socket must stay open before a later close counts as healthy
- * and gives the next reconnect a fresh attempt budget. A socket the server
- * accepts and closes at once is not healthy, however quickly `onopen` ran,
- * and neither is one that only received the Error frame sent before close
- * 1011. Same window as the SSE client.
- */
-const STABLE_CONNECTION_MS = 30_000;
+/** What the `ws` package has on top of the standard WebSocket. */
+type Socket = WebSocket & {
+  terminate?: () => void;
+  on?: (
+    event: "unexpected-response",
+    listener: (request: unknown, response: HandshakeAnswer) => void,
+  ) => void;
+};
+
+/** An answer of `node:http` to the handshake that did not accept it. */
+interface HandshakeAnswer {
+  statusCode?: number;
+  headers: Record<string, string | string[] | undefined>;
+  on(event: string, listener: (chunk: unknown) => void): void;
+}
 
 /**
  * WebSocket Realtime Client
  *
- * Connects to the Spooled API WebSocket endpoint and emits typed events.
+ * Connects to the Spooled API WebSocket endpoint and emits typed events. It
+ * stays connected until `disconnect()`: see {@link RealtimeConnection.connect}.
  */
-export class WebSocketRealtimeClient {
-  private readonly options: Required<RealtimeConnectionOptions>;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private ws: any = null;
-  private state: ConnectionState = "disconnected";
-  private reconnectAttempts = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  /** When the current socket opened (for the stable-connection check). */
-  private connectedAt: number | null = null;
+export class WebSocketRealtimeClient extends RealtimeConnection {
+  private readonly subscriptions = new Map<string, SubscriptionFilter>();
   /**
-   * Set when the server rejected our token on the upgrade (e.g. HTTP 401/403).
-   * The next (re)connect uses it to force the token provider to mint a fresh
-   * JWT instead of replaying the rejected one (which would loop forever).
+   * True from the first subscribe on: without a subscription left, no event is
+   * delivered. Before it, all are.
    */
-  private authFailure = false;
-  private subscriptions: Map<string, SubscriptionFilter> = new Map();
+  private filtered = false;
 
-  // Event handlers
-  private eventHandlers: Map<RealtimeEventType, Set<EventHandler>> = new Map();
-  private allEventsHandlers: Set<GenericEventHandler> = new Set();
-  private stateChangeHandlers: Set<(state: ConnectionState) => void> =
-    new Set();
-
-  constructor(options: RealtimeConnectionOptions) {
-    // All defaults are applied AFTER the spread. SpooledRealtime forwards each of
-    // these options as possibly-`undefined`, and a pre-spread default is clobbered
-    // by an explicit `undefined` — e.g. autoReconnect would resolve to undefined
-    // (falsy), silently disabling reconnect despite the documented default `true`,
-    // and debug would become undefined and throw when connect() calls it.
-    this.options = {
-      ...options,
-      autoReconnect: options.autoReconnect ?? true,
-      maxReconnectAttempts: options.maxReconnectAttempts ?? 10,
-      reconnectDelay: options.reconnectDelay ?? 1000,
-      maxReconnectDelay: options.maxReconnectDelay ?? 30000,
-      // Always resolve to a provider so reconnects can mint a fresh JWT.
-      // Falls back to the static token when no provider is supplied.
-      tokenProvider: options.tokenProvider ?? (async () => options.token),
-      debug: options.debug ?? (() => {}),
-    };
-  }
+  private socket: Socket | null = null;
+  /** What the server filters by on the open connection. */
+  private readonly serverFilters = new Map<string, SubscriptionFilter>();
+  /**
+   * The server had a filter on this connection. It has no command to go back to
+   * sending everything.
+   */
+  private narrowed = false;
 
   /**
-   * Get current connection state
+   * Disconnect from the WebSocket server and forget the subscriptions
    */
-  getState(): ConnectionState {
-    return this.state;
-  }
-
-  /**
-   * Get WebSocket implementation (browser native or Node.js ws package)
-   */
-  private async getWebSocketImpl(): Promise<typeof WebSocket> {
-    if (typeof WebSocket !== "undefined") {
-      return WebSocket;
-    }
-    // Node.js environment - use ws package with dynamic import for ESM compatibility
-    const wsModule = await import("ws");
-    return wsModule.default as unknown as typeof WebSocket;
-  }
-
-  /**
-   * Connect to the WebSocket server
-   */
-  async connect(): Promise<void> {
-    if (this.state === "connected" || this.state === "connecting") {
-      return;
-    }
-
-    this.setState("connecting");
-
-    // Build WebSocket URL with a freshly-minted token
-    let wsUrl: string;
-    try {
-      wsUrl = await this.buildWsUrl();
-    } catch (error) {
-      this.setState("disconnected");
-      throw new Error(`Failed to acquire realtime token: ${error}`);
-    }
-    // Redact the token query param so JWTs never land in logs.
-    this.options.debug(`Connecting to ${redactToken(wsUrl)}`);
-
-    // Get WebSocket implementation (async for ESM compatibility in Node.js)
-    let WebSocketImpl: typeof WebSocket;
-    try {
-      WebSocketImpl = await this.getWebSocketImpl();
-    } catch (error) {
-      this.setState("disconnected");
-      throw new Error(`Failed to load WebSocket implementation: ${error}`);
-    }
-
-    return new Promise((resolve, reject) => {
-      try {
-        this.ws = new WebSocketImpl(wsUrl);
-
-        this.ws.onopen = () => {
-          this.options.debug("WebSocket connected");
-          this.setState("connected");
-          // The attempt counter is NOT reset here: a socket the server accepts
-          // and then closes at once (the event channel cannot be opened, close
-          // 1011, often after an Error text frame) would otherwise refill the
-          // budget on every cycle and reconnect forever. It resets once the
-          // connection has proved stable (see handleDisconnect).
-          this.connectedAt = Date.now();
-          this.resubscribeAll();
-          resolve();
-        };
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        this.ws.onmessage = (event: any) => {
-          this.handleMessage(
-            typeof event.data === "string" ? event.data : String(event.data),
-          );
-        };
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        this.ws.onclose = (event: any) => {
-          this.options.debug(`WebSocket closed: ${event.code} ${event.reason}`);
-          const wasConnecting = this.state === "connecting";
-          this.handleDisconnect();
-          if (wasConnecting) {
-            reject(
-              new Error(
-                `WebSocket connection failed: ${event.reason || "Unknown error"}`,
-              ),
-            );
-          }
-        };
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        this.ws.onerror = (event: any) => {
-          this.options.debug("WebSocket error", event);
-          // The Node `ws` package surfaces a rejected upgrade here as an error
-          // whose message is e.g. "Unexpected server response: 401". Flag it so
-          // the next reconnect forces a fresh token rather than replaying the
-          // rejected one. (Browsers don't expose the status; expiry-based
-          // refresh still covers the common case there.)
-          if (isAuthFailureEvent(event)) {
-            this.authFailure = true;
-          }
-        };
-      } catch (error) {
-        this.setState("disconnected");
-        reject(error);
-      }
-    });
-  }
-
-  /**
-   * Disconnect from the WebSocket server
-   */
-  disconnect(): void {
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-
-    if (this.ws) {
-      this.ws.onclose = null; // Prevent reconnect
-      this.ws.close(1000, "Client disconnect");
-      this.ws = null;
-    }
-
-    // onclose was cleared, so handleDisconnect never runs. A socket that
-    // stayed up would keep its spent reconnect count and the next connect()
-    // would die after one more drop. Refill only after STABLE_CONNECTION_MS,
-    // the same bar as a server-side close. A frame alone is not enough: the
-    // server sends an Error event and then close 1011 when the event channel
-    // cannot be opened.
-    if (this.connectionWasStable()) {
-      this.reconnectAttempts = 0;
-    }
-    this.connectedAt = null;
-    this.setState("disconnected");
+  override disconnect(): void {
     this.subscriptions.clear();
+    this.filtered = false;
+    super.disconnect();
   }
 
   /**
    * Subscribe to events matching a filter.
    *
-   * The server applies filtering itself and sends no acknowledgement, so this
-   * resolves as soon as the command has been written to the socket. The filter
-   * is tracked locally so it is replayed automatically on reconnect.
+   * From the first subscribe on, an event is delivered when it matches at least
+   * one subscription; an empty filter matches every event. Works at any time:
+   * a filter given while the client is not connected applies from the start of
+   * the next connection, and every reconnect installs it again.
+   *
+   * The server sends no acknowledgement, so this resolves as soon as the command
+   * has been written to the socket.
    */
   async subscribe(filter: SubscriptionFilter): Promise<void> {
-    const filterId = this.filterToId(filter);
-
-    if (this.subscriptions.has(filterId)) {
-      return; // Already subscribed
-    }
-
-    this.subscriptions.set(filterId, filter);
-
-    if (this.state === "connected") {
-      this.sendCommand("Subscribe", filter);
-    }
+    this.subscriptions.set(filterId(filter), { ...filter });
+    this.filtered = true;
+    this.updateServer();
   }
 
   /**
-   * Unsubscribe from events matching a filter.
-   *
-   * Fire-and-forget, like {@link subscribe} — the server sends no ack.
+   * Unsubscribe from events matching a filter that was given to
+   * {@link subscribe}. After the last one no event is delivered until the next
+   * subscribe.
    */
   async unsubscribe(filter: SubscriptionFilter): Promise<void> {
-    const filterId = this.filterToId(filter);
-
-    if (!this.subscriptions.has(filterId)) {
-      return; // Not subscribed
-    }
-
-    this.subscriptions.delete(filterId);
-
-    if (this.state === "connected") {
-      this.sendCommand("Unsubscribe", filter);
+    if (this.subscriptions.delete(filterId(filter))) {
+      this.updateServer();
     }
   }
 
   /**
-   * Add an event listener for a specific event type
+   * The server applies the filters too, but it sends every event until it has
+   * read the first command, some versions also after the last unsubscribe, and
+   * it does not know a worker filter.
    */
-  on<T extends RealtimeEventType>(type: T, handler: EventHandler): () => void {
-    if (!this.eventHandlers.has(type)) {
-      this.eventHandlers.set(type, new Set());
+  protected override wants(event: RealtimeEvent): boolean {
+    if (!this.filtered || isServiceEvent(event)) {
+      return true;
     }
-    this.eventHandlers.get(type)!.add(handler);
-
-    // Return unsubscribe function
-    return () => this.off(type, handler);
-  }
-
-  /**
-   * Remove an event listener
-   */
-  off<T extends RealtimeEventType>(type: T, handler: EventHandler): void {
-    const handlers = this.eventHandlers.get(type);
-    if (handlers) {
-      handlers.delete(handler);
+    for (const filter of this.subscriptions.values()) {
+      if (matchesFilter(event, filter)) {
+        return true;
+      }
     }
+    return false;
   }
 
-  /**
-   * Add a listener for all events
-   */
-  onEvent(handler: GenericEventHandler): () => void {
-    this.allEventsHandlers.add(handler);
-    return () => this.allEventsHandlers.delete(handler);
-  }
-
-  /**
-   * Add a listener for state changes
-   */
-  onStateChange(handler: (state: ConnectionState) => void): () => void {
-    this.stateChangeHandlers.add(handler);
-    return () => this.stateChangeHandlers.delete(handler);
-  }
-
-  // Private methods
-
-  private async buildWsUrl(): Promise<string> {
-    // wsUrl should already be ws:// or wss://
-    const wsBase = this.options.wsUrl;
-    // Reuse the provider's cached JWT unless the previous attempt was rejected
-    // for auth (401/403 on the upgrade), in which case force a fresh token so a
-    // stale/revoked one can't block recovery. Clear the flag either way.
-    const forceRefresh = this.authFailure;
-    this.authFailure = false;
-    const token = await this.options.tokenProvider(forceRefresh);
-    return `${wsBase}/api/v1/ws?token=${encodeURIComponent(token)}`;
-  }
-
-  private setState(state: ConnectionState): void {
-    if (this.state !== state) {
-      this.state = state;
-      this.stateChangeHandlers.forEach((handler) => handler(state));
+  protected override async dial(attempt: ConnectAttempt): Promise<void> {
+    const url = await this.buildWsUrl(attempt.signal);
+    const WebSocketImpl = await this.getWebSocketImpl();
+    if (attempt.signal.aborted) {
+      return;
     }
-  }
-
-  private handleMessage(data: string): void {
+    // The token in the URL must never land in a log or an error message.
+    this.options.debug(`Connecting to ${redactToken(url)}`);
+    let socket: Socket;
     try {
-      // Backend emits snake_case; convert to camelCase to match the typed
-      // event shapes (jobId, queueName, durationMs, ...). User blobs like
-      // `result`/`payload` are preserved via SKIP_CONVERSION_KEYS.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const message = convertResponse(parseApiJson(data)) as any;
+      socket = new WebSocketImpl(url);
+    } catch (error) {
+      throw new FinalError(
+        redactToken(`WebSocket connection failed: ${error}`),
+      );
+    }
 
-      // The backend tags events with the PascalCase enum variant name
-      // (`JobCompleted`, `QueueStats`, ...); the SDK's public API dispatches by
-      // dotted name (`job.completed`, `queue.stats`). Translate before dispatch
-      // so `on('job.completed', ...)` fires. Unknown/pre-dotted names pass
-      // through unchanged.
-      const eventType = mapEventType(String(message.type));
-      message.type = eventType;
-      const event = message as RealtimeEvent;
-      this.options.debug(`Received event: ${eventType}`, event);
+    const link: RealtimeLink = {
+      observable: true,
+      close: () => {
+        socket.close(1000, "Client disconnect");
+        // On a dead connection the answer never comes, and the open socket
+        // would keep the process alive.
+        const { terminate } = socket;
+        if (terminate) {
+          setTimeout(() => terminate.call(socket), CLOSE_GRACE_MS).unref?.();
+        }
+      },
+      abort: () => {
+        if (socket.terminate) {
+          socket.terminate();
+        } else {
+          socket.close();
+        }
+      },
+      probe: () => this.send(socket, { cmd: "Ping" }),
+    };
+    attempt.link = link;
 
-      // Emit to specific handlers
-      const handlers = this.eventHandlers.get(eventType as RealtimeEventType);
-      if (handlers) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const eventData = (event as any).data;
-        handlers.forEach((handler) => {
-          try {
-            handler(eventData);
-          } catch (error) {
-            this.options.debug("Event handler error", error);
-          }
+    // The runtime's own WebSocket does not tell why a handshake failed.
+    const unexplained = !socket.terminate;
+    let opened = false;
+    socket.onopen = () => {
+      opened = true;
+      this.socket = socket;
+      this.options.debug("WebSocket connected");
+      this.opened(attempt);
+    };
+    socket.onmessage = (event: { data: unknown }) => {
+      if (this.link === link) {
+        this.heard(link);
+        this.handleMessage(String(event.data));
+      }
+    };
+    // The `ws` package shows the whole answer to a refused handshake.
+    socket.on?.("unexpected-response", (_request, response) => {
+      void isAnswerOfApi(response).then((fromApi) => {
+        const { statusCode: status } = response;
+        this.ended(link, {
+          error: new Error(
+            `WebSocket connection failed: Unexpected server response: ${status}`,
+          ),
+          refused: fromApi && status === 401,
+          // It can also be a firewall in front of the API, or a queue that the
+          // key may not see: a login for every attempt would not change that.
+          unexplained: fromApi && status === 403,
+        });
+      });
+    });
+    // Whichever comes first ends the connection: some runtimes report a refused
+    // handshake with `error` and never with `close`.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    socket.onerror = (event: any) => {
+      this.options.debug("WebSocket error", event?.message);
+      const end: LinkEnd = {
+        error: new Error(
+          `WebSocket connection failed: ${event?.message || "Unknown error"}`,
+        ),
+        refused: isAuthFailureEvent(event) && !isForbidden(event),
+        // 403 can also be a firewall in front of the API: a login for every
+        // attempt would not change that.
+        unexplained: isForbidden(event) || (unexplained && !opened),
+      };
+      this.ended(link, end);
+    };
+    socket.onclose = (event: { code: number; reason: string }) => {
+      this.options.debug(`WebSocket closed: ${event.code} ${event.reason}`);
+      const end: LinkEnd = {
+        error: new Error(
+          `WebSocket connection failed: ${event.reason || "Unknown error"}`,
+        ),
+        refused: event.code === CLOSE_POLICY,
+        unexplained: unexplained && !opened,
+      };
+      this.ended(link, end);
+    };
+  }
+
+  protected override onOpened(): void {
+    this.serverFilters.clear();
+    this.narrowed = false;
+    this.updateServer();
+  }
+
+  /**
+   * The one the user chose, else that of the runtime. In Node.js 22 and later the
+   * latter goes through the dispatcher the program set for `fetch`, with its
+   * proxy and certificates, which the `ws` package knows nothing of.
+   */
+  private async getWebSocketImpl(): Promise<new (url: string) => Socket> {
+    const chosen =
+      this.options.WebSocket ??
+      (typeof WebSocket !== "undefined"
+        ? WebSocket
+        : // Dynamic import for ESM compatibility
+          (await import("ws")).default);
+    return chosen as unknown as new (url: string) => Socket;
+  }
+
+  private async buildWsUrl(signal?: AbortSignal): Promise<string> {
+    const token = await this.getToken(signal);
+    return `${this.options.wsUrl}/api/v1/ws?token=${encodeURIComponent(token)}`;
+  }
+
+  /**
+   * Brings the filters of the server in line with the subscriptions.
+   *
+   * The server combines a queue and a job id with "and", several commands with
+   * "or". It ignores a command that names neither.
+   */
+  private updateServer(): void {
+    const { socket } = this;
+    if (!socket || !this.link) {
+      return;
+    }
+    const wanted = new Map<string, SubscriptionFilter>();
+    for (const { queueName, jobId } of this.subscriptions.values()) {
+      if (!queueName && !jobId) {
+        // Wants more than the server can filter by: it has to send everything.
+        if (this.narrowed) {
+          this.redial();
+        }
+        return;
+      }
+      wanted.set(filterId({ queueName, jobId }), { queueName, jobId });
+    }
+
+    for (const [id, filter] of wanted) {
+      if (!this.serverFilters.has(id)) {
+        this.serverFilters.set(id, filter);
+        this.narrowed = true;
+        this.send(socket, {
+          cmd: "Subscribe",
+          queue: filter.queueName,
+          job_id: filter.jobId,
         });
       }
+    }
+    for (const [id, filter] of this.serverFilters) {
+      if (wanted.has(id)) {
+        continue;
+      }
+      // In an unsubscribe a missing field means "any", so it would take a
+      // narrower filter along. While one is needed, this one stays.
+      const { queueName, jobId } = filter;
+      const takesAlong = [...wanted.values()].some(
+        (other) =>
+          (!queueName || queueName === other.queueName) &&
+          (!jobId || jobId === other.jobId),
+      );
+      if (!takesAlong) {
+        this.serverFilters.delete(id);
+        this.send(socket, {
+          cmd: "Unsubscribe",
+          queue: queueName,
+          job_id: jobId,
+        });
+      }
+    }
+  }
 
-      // Emit to all-events handlers
-      this.allEventsHandlers.forEach((handler) => {
-        try {
-          handler(event);
-        } catch (error) {
-          this.options.debug("Event handler error", error);
-        }
-      });
+  /** A command that cannot be sent is not lost: the reconnect sends them all. */
+  private send(socket: Socket, command: WebSocketCommand): void {
+    try {
+      socket.send(JSON.stringify(command));
     } catch (error) {
-      this.options.debug("Failed to parse message", { data, error });
+      this.options.debug(`Failed to send ${command.cmd}`, error);
     }
-  }
-
-  /**
-   * The socket has been open long enough to count as healthy. A text frame
-   * does not count: ChannelClosed and AuthUnavailable send an Error event
-   * and then close 1011, so any frame would reset the budget every cycle.
-   */
-  private connectionWasStable(): boolean {
-    return (
-      this.connectedAt !== null &&
-      Date.now() - this.connectedAt >= STABLE_CONNECTION_MS
-    );
-  }
-
-  private handleDisconnect(): void {
-    this.ws = null;
-
-    // A connection that stayed up long enough was healthy (a quiet hour, or
-    // the server's own cap): give the next reconnect a fresh budget. One the
-    // server accepted and closed at once keeps counting toward
-    // maxReconnectAttempts, and the delay keeps backing off, until the budget
-    // is spent.
-    if (this.connectionWasStable()) {
-      this.reconnectAttempts = 0;
-    }
-    this.connectedAt = null;
-
-    if (
-      this.options.autoReconnect &&
-      this.reconnectAttempts < this.options.maxReconnectAttempts
-    ) {
-      this.scheduleReconnect();
-    } else {
-      this.setState("disconnected");
-    }
-  }
-
-  private scheduleReconnect(): void {
-    this.setState("reconnecting");
-    this.reconnectAttempts++;
-
-    const baseDelay = Math.min(
-      this.options.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1),
-      this.options.maxReconnectDelay,
-    );
-    // Add randomized jitter (up to +25%) to avoid a thundering-herd reconnect
-    // storm when many clients drop at the same moment. Matches utils/retry.ts.
-    const delay = Math.floor(baseDelay + Math.random() * baseDelay * 0.25);
-
-    this.options.debug(
-      `Scheduling reconnect attempt ${this.reconnectAttempts} in ${delay}ms`,
-    );
-
-    this.reconnectTimer = setTimeout(async () => {
-      try {
-        await this.connect();
-      } catch (error) {
-        this.options.debug("Reconnect failed", error);
-        if (
-          this.options.autoReconnect &&
-          this.reconnectAttempts < this.options.maxReconnectAttempts
-        ) {
-          this.scheduleReconnect();
-        } else {
-          this.setState("disconnected");
-        }
-      }
-    }, delay);
-  }
-
-  private resubscribeAll(): void {
-    for (const filter of this.subscriptions.values()) {
-      try {
-        this.sendCommand("Subscribe", filter);
-      } catch (error) {
-        this.options.debug("Failed to resubscribe", { filter, error });
-      }
-    }
-  }
-
-  /**
-   * Send a subscribe/unsubscribe command to the server.
-   *
-   * The backend `ClientCommand` shape is `{ cmd, queue, job_id }` and it sends
-   * no acknowledgement, so this is fire-and-forget — it writes to the socket
-   * and returns. The `SubscriptionFilter`'s `workerId`/`scheduleId` have no
-   * server-side equivalent and are ignored.
-   */
-  private sendCommand(
-    cmd: "Subscribe" | "Unsubscribe",
-    filter: SubscriptionFilter,
-  ): void {
-    if (!this.ws || this.state !== "connected") {
-      throw new Error("WebSocket not connected");
-    }
-
-    const command: WebSocketCommand = {
-      cmd,
-      queue: filter.queueName,
-      job_id: filter.jobId,
-    };
-    this.ws.send(JSON.stringify(command));
-  }
-
-  private filterToId(filter: SubscriptionFilter): string {
-    return JSON.stringify(filter);
   }
 }
 
@@ -471,6 +314,30 @@ export class WebSocketRealtimeClient {
  */
 export function redactToken(url: string): string {
   return url.replace(/([?&](?:token|api_key)=)[^&]*/gi, "$1***");
+}
+
+/** The most of a body that is read to see whose it is. */
+const MAX_ANSWER_CHARS = 10_000;
+
+function isAnswerOfApi(response: HandshakeAnswer): Promise<boolean> {
+  return new Promise((resolve) => {
+    let body = "";
+    const decide = () =>
+      resolve(isApiAnswer(response.headers["x-api-version"], parseJson(body)));
+    response.on("data", (chunk) => {
+      body += String(chunk);
+      if (body.length > MAX_ANSWER_CHARS) decide();
+    });
+    for (const end of ["end", "close", "error"]) response.on(end, decide);
+  });
+}
+
+/** Whether the upgrade was refused with a 403, as far as the runtime tells. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isForbidden(event: any): boolean {
+  const status = event?.status ?? event?.statusCode ?? event?.error?.status;
+  const text = String(event?.message ?? event?.error?.message ?? "");
+  return status === 403 || /\b403\b/.test(text);
 }
 
 /**

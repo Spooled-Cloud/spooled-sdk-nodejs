@@ -22,6 +22,8 @@ export interface SystemInfo {
 export interface JobSummaryStats {
   total: number;
   pending: number;
+  /** Jobs that wait for their time */
+  scheduled?: number;
   processing: number;
   completed24h: number;
   failed24h: number;

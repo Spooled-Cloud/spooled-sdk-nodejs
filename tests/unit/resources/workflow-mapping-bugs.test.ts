@@ -80,7 +80,7 @@ const DETAIL = {
 };
 
 describe("mapWorkflowGetResponse", () => {
-  it("drops description, startedAt, and metadata the API sends", () => {
+  it("keeps description, startedAt, and metadata the API sends", () => {
     const mapped = mapWorkflowGetResponse({
       id: "workflow_123",
       name: "My Workflow",
@@ -96,9 +96,9 @@ describe("mapWorkflowGetResponse", () => {
     });
 
     expect(mapped.totalJobs).toBe(2);
-    expect("description" in mapped).toBe(false);
-    expect("startedAt" in mapped).toBe(false);
-    expect("metadata" in mapped).toBe(false);
+    expect(mapped.description).toBe("keep me");
+    expect(mapped.startedAt).toBe("2024-01-01T00:00:01Z");
+    expect(mapped.metadata).toEqual({ env: "prod" });
   });
 });
 
@@ -132,15 +132,13 @@ describe("mapWorkflowDetailJobs runtime", () => {
     expect(jobs[0].result).toEqual([1, 2, 3]);
   });
 
-  it("drops backend metadata (job.tags) instead of exposing tags", async () => {
+  it("keeps the tags of a job under the API's name, metadata", async () => {
     stubDetail();
     const jobs = await createClient().workflows.jobs.list("workflow_123");
     expect(
       (jobs[0] as { tags?: unknown; metadata?: unknown }).tags,
     ).toBeUndefined();
-    expect(
-      (jobs[0] as { tags?: unknown; metadata?: unknown }).metadata,
-    ).toBeUndefined();
+    expect(jobs[0].metadata).toEqual({ tag: "urgent" });
   });
 
   it("maps timeout_ms onto timeoutSeconds; omits timeout when timeout_ms is absent", async () => {
@@ -150,7 +148,7 @@ describe("mapWorkflowDetailJobs runtime", () => {
     expect(jobs[2].timeoutSeconds).toBeUndefined();
   });
 
-  it("does not invent an empty key: the API does not return one (SDKNP-18)", async () => {
+  it("does not invent an empty key: the API does not return one", async () => {
     stubDetail();
     const client = createClient();
     const jobs = await client.workflows.jobs.list("workflow_123");

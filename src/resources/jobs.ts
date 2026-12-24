@@ -4,7 +4,14 @@
  * Handles job operations including worker processing endpoints.
  */
 
-import type { HttpClient, QueryParams } from "../utils/http.js";
+import type {
+  AttemptHistory,
+  HttpClient,
+  QueryParams,
+  RequestOptions,
+} from "../utils/http.js";
+import { isAlreadyCompleted, isAlreadyFailed } from "../utils/ack.js";
+import { idSegment } from "../utils/path.js";
 import { coerceFailureMessage } from "../utils/failure.js";
 import { hasMoreFromHeaders, toQueryTimestamp } from "../utils/paging.js";
 import type { ListPage } from "../types/common.js";
@@ -22,7 +29,7 @@ import type {
   ClaimJobsResult,
   CompleteJobParams,
   FailJobParams,
-  HeartbeatJobParams,
+  JobHeartbeatParams,
   BoostPriorityResponse,
   BulkEnqueueParams,
   BulkEnqueueResponse,
@@ -126,7 +133,7 @@ export class JobsResource {
    * Get a job by ID
    */
   async get(id: string): Promise<Job> {
-    const job = await this.http.get<Job>(`/jobs/${id}`);
+    const job = await this.http.get<Job>(`/jobs/${idSegment(id, "job id")}`);
     return withJobType(job);
   }
 
@@ -134,14 +141,16 @@ export class JobsResource {
    * Cancel a pending or scheduled job
    */
   async cancel(id: string): Promise<void> {
-    await this.http.delete(`/jobs/${id}`);
+    await this.http.delete(`/jobs/${idSegment(id, "job id")}`);
   }
 
   /**
    * Retry a failed or dead-lettered job
    */
   async retry(id: string): Promise<Job> {
-    const job = await this.http.post<Job>(`/jobs/${id}/retry`);
+    const job = await this.http.post<Job>(
+      `/jobs/${idSegment(id, "job id")}/retry`,
+    );
     return withJobType(job);
   }
 
@@ -152,9 +161,12 @@ export class JobsResource {
     id: string,
     priority: number,
   ): Promise<BoostPriorityResponse> {
-    return this.http.put<BoostPriorityResponse>(`/jobs/${id}/priority`, {
-      priority,
-    });
+    return this.http.put<BoostPriorityResponse>(
+      `/jobs/${idSegment(id, "job id")}/priority`,
+      {
+        priority,
+      },
+    );
   }
 
   /**
@@ -182,7 +194,7 @@ export class JobsResource {
     params?: JobHistoryParams,
   ): Promise<ListPage<JobHistoryEvent>> {
     const response = await this.http.request<JobHistoryEvent[]>(
-      `/jobs/${id}/history`,
+      `/jobs/${idSegment(id, "job id")}/history`,
       {
         method: "GET",
         params: {
@@ -206,10 +218,12 @@ export class JobsResource {
   }
 
   /**
-   * Get job statistics
+   * Get job statistics, of all queues or of one
    */
-  async getStats(): Promise<JobStats> {
-    return this.http.get<JobStats>("/jobs/stats");
+  async getStats(params?: { queueName?: string }): Promise<JobStats> {
+    return this.http.get<JobStats>("/jobs/stats", {
+      params: { queueName: params?.queueName },
+    });
   }
 
   /**
@@ -239,43 +253,51 @@ export class JobsResource {
   /**
    * Claim jobs for worker processing
    */
-  async claim(params: ClaimJobsParams): Promise<ClaimJobsResult> {
-    return this.http.post<ClaimJobsResult>("/jobs/claim", params);
+  async claim(
+    params: ClaimJobsParams,
+    options?: RequestOptions,
+  ): Promise<ClaimJobsResult> {
+    return this.http.post<ClaimJobsResult>("/jobs/claim", params, options);
   }
 
   /**
    * Complete a job (worker ack)
    *
    * Lease-fenced and idempotent on the server, so a network error, timeout or
-   * 5xx is retried: a lost ack would otherwise re-run a finished job.
+   * 5xx is retried: a lost ack would otherwise re-run a finished job. When the
+   * retry learns that the first request had worked after all, the call
+   * succeeds. It is sent even while the circuit breaker is open.
    */
   async complete(
     id: string,
     params: CompleteJobParams,
+    options?: RequestOptions,
   ): Promise<{ success: boolean }> {
-    return this.http.post<{ success: boolean }>(
-      `/jobs/${id}/complete`,
+    return this.ack(
+      `/jobs/${idSegment(id, "job id")}/complete`,
       params,
-      { idempotent: true },
+      isAlreadyCompleted,
+      options,
     );
   }
 
   /**
    * Fail a job (worker nack)
    *
-   * `params.error` is made acceptable first: empty text becomes "Job failed"
-   * and text over 2048 characters is truncated, because the API rejects both
-   * with a 400 that would leave the job processing until its lease expires.
+   * `params.error` is made acceptable first: empty text becomes "Job failed" and
+   * text over 4096 bytes, the most the API stores, is cut and marked.
    * Retried like {@link JobsResource.complete}.
    */
   async fail(
     id: string,
     params: FailJobParams,
+    options?: RequestOptions,
   ): Promise<{ success: boolean; error?: string }> {
-    return this.http.post<{ success: boolean; error?: string }>(
-      `/jobs/${id}/fail`,
+    return this.ack(
+      `/jobs/${idSegment(id, "job id")}/fail`,
       { ...params, error: coerceFailureMessage(params.error) },
-      { idempotent: true },
+      isAlreadyFailed,
+      options,
     );
   }
 
@@ -287,13 +309,37 @@ export class JobsResource {
    */
   async heartbeat(
     id: string,
-    params: HeartbeatJobParams,
+    params: JobHeartbeatParams,
+    options?: RequestOptions,
   ): Promise<{ success: boolean }> {
     return this.http.post<{ success: boolean }>(
-      `/jobs/${id}/heartbeat`,
+      `/jobs/${idSegment(id, "job id")}/heartbeat`,
       params,
-      { idempotent: true },
+      { ...options, idempotent: true, skipCircuitBreaker: true },
     );
+  }
+
+  /** Send a complete or fail, and recognise one that an earlier attempt made. */
+  private async ack(
+    path: string,
+    body: unknown,
+    isAlreadyRecorded: (error: unknown) => boolean,
+    options?: RequestOptions,
+  ): Promise<{ success: boolean }> {
+    const history: AttemptHistory = {};
+    try {
+      return await this.http.post<{ success: boolean }>(path, body, {
+        ...options,
+        idempotent: true,
+        skipCircuitBreaker: true,
+        history,
+      });
+    } catch (error) {
+      if (history.unanswered && isAlreadyRecorded(error)) {
+        return { success: true };
+      }
+      throw error;
+    }
   }
 
   // DLQ operations (private implementations)

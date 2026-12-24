@@ -5,7 +5,10 @@
  */
 
 import type { RetryConfig } from "../config.js";
-import { RateLimitError, isRetryableError } from "../errors.js";
+import { RateLimitError, ServerError, isRetryableError } from "../errors.js";
+
+/** Longest delay `setTimeout` accepts (a larger one fires immediately). */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** Options for a single retry operation */
 export interface RetryOptions {
@@ -18,39 +21,53 @@ export interface RetryOptions {
 }
 
 /**
+ * `Retry-After` counts whole seconds, so settings that wait only milliseconds
+ * could never honour one: this much is always waited for.
+ */
+const MIN_SERVER_WAIT_MS = 5000;
+
+/**
  * Calculate delay for a given attempt using exponential backoff with optional jitter
  *
  * @param attempt - Current attempt number (1-based)
  * @param config - Retry configuration
- * @param retryAfterSeconds - Optional Retry-After header value
- * @returns Delay in milliseconds
+ * @param retryAfterSeconds - Optional Retry-After header value. It is returned
+ *   uncut: a request sent earlier than the server asked for is refused again.
+ * @returns Delay in milliseconds, jitter included at most `maxDelay` unless the
+ *   server asked for more
  */
 export function calculateDelay(
   attempt: number,
   config: RetryConfig,
   retryAfterSeconds?: number,
 ): number {
-  // If we have a Retry-After value, use it (but respect maxDelay)
   if (retryAfterSeconds !== undefined && retryAfterSeconds > 0) {
-    const retryAfterMs = retryAfterSeconds * 1000;
-    return Math.min(retryAfterMs, config.maxDelay);
+    return retryAfterSeconds * 1000;
   }
 
+  // Leave room for up to 25% jitter below maxDelay, so that capped delays do
+  // not all become equal.
+  const cap = config.jitter ? config.maxDelay / 1.25 : config.maxDelay;
+
   // Calculate exponential delay: baseDelay * factor^(attempt-1)
-  const exponentialDelay =
-    config.baseDelay * Math.pow(config.factor, attempt - 1);
+  let delay = Math.min(
+    config.baseDelay * Math.pow(config.factor, attempt - 1),
+    cap,
+  );
 
-  // Cap at maxDelay
-  let delay = Math.min(exponentialDelay, config.maxDelay);
-
-  // Add jitter if enabled (random value between 0 and 25% of delay)
   if (config.jitter) {
-    const jitterRange = delay * 0.25;
-    const jitter = Math.random() * jitterRange;
-    delay = delay + jitter;
+    delay += Math.random() * delay * 0.25;
   }
 
   return Math.floor(delay);
+}
+
+/** The `Retry-After` the server sent with this error, in seconds. */
+function retryAfterOf(error: Error): number | undefined {
+  if (error instanceof RateLimitError) {
+    return error.rateLimitInfo.retryAfter;
+  }
+  return error instanceof ServerError ? error.retryAfter : undefined;
 }
 
 /**
@@ -95,10 +112,13 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       return;
     }
 
-    const timeoutId = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
+    const timeoutId = setTimeout(
+      () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      Math.min(ms, MAX_TIMER_MS),
+    );
 
     const onAbort = () => {
       clearTimeout(timeoutId);
@@ -123,6 +143,14 @@ export async function withRetry<T>(
 ): Promise<T> {
   const { config, signal, onRetry } = options;
   let lastError: Error | undefined;
+  // What the retry settings may wait altogether also bounds the waits that the
+  // server asks for. Beyond it the caller gets the error, with its
+  // `retryAfter`, instead of a call that seems to hang.
+  const longestWait = Math.max(
+    config.maxDelay * config.maxRetries,
+    MIN_SERVER_WAIT_MS,
+  );
+  let waitedForServer = 0;
 
   for (let attempt = 1; attempt <= config.maxRetries + 1; attempt++) {
     // Check if aborted before each attempt
@@ -141,12 +169,20 @@ export async function withRetry<T>(
         throw err;
       }
 
-      // Calculate delay
-      let retryAfter: number | undefined;
-      if (err instanceof RateLimitError) {
-        retryAfter = err.getRetryAfter();
+      const retryAfter = retryAfterOf(err);
+      let delayMs: number;
+      if (retryAfter !== undefined && retryAfter > 0) {
+        delayMs = calculateDelay(attempt, config, retryAfter);
+        waitedForServer += delayMs;
+        if (waitedForServer > longestWait) {
+          throw err;
+        }
+      } else if (err instanceof RateLimitError && err.getRetryAfter() > 0) {
+        // No Retry-After: a guess from the reset time (or a minute).
+        delayMs = Math.min(err.getRetryAfter() * 1000, config.maxDelay);
+      } else {
+        delayMs = calculateDelay(attempt, config);
       }
-      const delayMs = calculateDelay(attempt, config, retryAfter);
 
       // Notify about retry
       onRetry?.(attempt, err, delayMs);

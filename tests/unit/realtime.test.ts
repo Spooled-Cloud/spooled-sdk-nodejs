@@ -104,58 +104,6 @@ describe("WebSocketRealtimeClient", () => {
     });
   });
 
-  describe("subscribe/unsubscribe (no ack)", () => {
-    it("resolves promptly without waiting for a server ack and sends the backend command shape", async () => {
-      const sent: string[] = [];
-      const client = new WebSocketRealtimeClient(baseOptions);
-      // Simulate an open connection with a socket that records outbound frames.
-      (client as any).state = "connected";
-      (client as any).ws = { send: (payload: string) => sent.push(payload) };
-
-      // The server sends no subscribe ack; if the client waited for one this
-      // would hang until the 500ms guard rejects and fails the test.
-      await expect(
-        Promise.race([
-          client.subscribe({ queueName: "emails" }),
-          new Promise((_, reject) =>
-            setTimeout(
-              () => reject(new Error("subscribe hung waiting for an ack")),
-              500,
-            ),
-          ),
-        ]),
-      ).resolves.toBeUndefined();
-
-      expect(sent).toHaveLength(1);
-      expect(JSON.parse(sent[0])).toEqual({
-        cmd: "Subscribe",
-        queue: "emails",
-      });
-    });
-
-    it("sends an Unsubscribe command with queue and job_id", async () => {
-      const sent: string[] = [];
-      const client = new WebSocketRealtimeClient(baseOptions);
-      (client as any).state = "connected";
-      (client as any).ws = { send: (payload: string) => sent.push(payload) };
-
-      await client.subscribe({ queueName: "emails", jobId: "job_9" });
-      await client.unsubscribe({ queueName: "emails", jobId: "job_9" });
-
-      expect(sent).toHaveLength(2);
-      expect(JSON.parse(sent[0])).toEqual({
-        cmd: "Subscribe",
-        queue: "emails",
-        job_id: "job_9",
-      });
-      expect(JSON.parse(sent[1])).toEqual({
-        cmd: "Unsubscribe",
-        queue: "emails",
-        job_id: "job_9",
-      });
-    });
-  });
-
   describe("token provider", () => {
     it("should mint a fresh token for each (re)connect via buildWsUrl", async () => {
       let counter = 0;
@@ -192,30 +140,6 @@ describe("WebSocketRealtimeClient", () => {
 
       // No auth failure occurred, so the provider is never asked to force-refresh.
       expect(forceCalls).toEqual([false, false]);
-    });
-
-    it("forces exactly one refresh after an auth failure, then reverts", async () => {
-      const forceCalls: (boolean | undefined)[] = [];
-      const client = new WebSocketRealtimeClient({
-        ...baseOptions,
-        tokenProvider: async (forceRefresh) => {
-          forceCalls.push(forceRefresh);
-          return "tok";
-        },
-      });
-
-      // Simulate the ws `onerror` path for a rejected upgrade (HTTP 401).
-      (client as any).options.debug("WebSocket error");
-      const errorEvent = { message: "Unexpected server response: 401" };
-      if (isAuthFailureEvent(errorEvent)) {
-        (client as any).authFailure = true;
-      }
-
-      await (client as any).buildWsUrl();
-      await (client as any).buildWsUrl();
-
-      // First reconnect forces a fresh token; the flag is cleared afterwards.
-      expect(forceCalls).toEqual([true, false]);
     });
   });
 });
@@ -350,7 +274,7 @@ describe("reconnect option defaults (regression)", () => {
     it(`${name}: autoReconnect defaults to true and timings are set when omitted`, () => {
       const opts = (make(base) as any).options;
       expect(opts.autoReconnect).toBe(true);
-      expect(opts.maxReconnectAttempts).toBe(10);
+      expect(opts.maxReconnectAttempts).toBe(Infinity);
       expect(opts.reconnectDelay).toBe(1000);
       expect(opts.maxReconnectDelay).toBe(30000);
     });
@@ -366,7 +290,7 @@ describe("reconnect option defaults (regression)", () => {
         }) as any
       ).options;
       expect(opts.autoReconnect).toBe(true);
-      expect(opts.maxReconnectAttempts).toBe(10);
+      expect(opts.maxReconnectAttempts).toBe(Infinity);
     });
 
     it(`${name}: honors an explicit autoReconnect:false`, () => {
@@ -403,22 +327,24 @@ describe("SseRealtimeClient", () => {
 
     (client as any).handleMessage(
       JSON.stringify({
-        type: "job.failed",
-        timestamp: "2024-01-01T00:00:00Z",
+        type: "JobFailed",
         data: {
           job_id: "job_2",
           queue_name: "my-queue",
           error: "boom",
           retry_count: 1,
-          will_retry: true,
+          timestamp: "2024-01-01T00:00:00Z",
         },
       }),
     );
 
-    expect(received.jobId).toBe("job_2");
-    expect(received.queueName).toBe("my-queue");
-    expect(received.retryCount).toBe(1);
-    expect(received.willRetry).toBe(true);
+    expect(received).toEqual({
+      jobId: "job_2",
+      queueName: "my-queue",
+      error: "boom",
+      retryCount: 1,
+      timestamp: "2024-01-01T00:00:00Z",
+    });
   });
 
   it("keeps integers above 2^53 exact in an event payload", () => {

@@ -34,6 +34,7 @@
 
 // Main client
 export { SpooledClient, createClient } from "./client.js";
+export type { SpooledRestClient } from "./rest-client.js";
 
 // Configuration
 export type {
@@ -124,7 +125,20 @@ export type {
   WorkerDeregisteredEvent,
   ScheduleTriggeredEvent,
   HeartbeatEvent,
+  QueueStatsEvent,
+  WorkerHeartbeatEvent,
+  SystemHealthEvent,
+  PingEvent,
+  RealtimeErrorEvent,
+  RealtimeServiceEvent,
+  RealtimeServiceEventType,
+  WebSocketConstructor,
+  WebSocketLike,
 } from "./realtime/index.js";
+
+// Webhooks
+export { verifyWebhookSignature } from "./webhook-signature.js";
+export type { WebhookHeaders } from "./webhook-signature.js";
 
 // Worker
 export { SpooledWorker } from "./worker/index.js";
@@ -150,6 +164,7 @@ export type {
   CircuitStateChange,
 } from "./utils/circuit-breaker.js";
 export { HttpClient, createHttpClient } from "./utils/http.js";
+export type { RequestOptions } from "./utils/http.js";
 export {
   withRetry,
   calculateDelay,

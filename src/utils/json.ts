@@ -160,9 +160,9 @@ function preserveExactIntegers(text: string): string {
       const raw = text.slice(start, i);
       const top = frames[frames.length - 1];
       if (top && top.kind === "object" && top.expect === "key") {
-        let key = "";
+        let key: unknown;
         try {
-          key = JSON.parse(raw) as string;
+          key = JSON.parse(raw);
         } catch {
           key = "";
         }

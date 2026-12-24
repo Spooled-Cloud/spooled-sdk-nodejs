@@ -9,6 +9,8 @@ import type {
   BillingStatus,
   CreateBillingPortalParams,
   CreateBillingPortalResponse,
+  CreateCheckoutParams,
+  CreateCheckoutResponse,
 } from "../types/billing.js";
 
 export class BillingResource {
@@ -21,6 +23,17 @@ export class BillingResource {
    */
   async getStatus(): Promise<BillingStatus> {
     return this.http.get<BillingStatus>("/billing/status");
+  }
+
+  /**
+   * Create a Stripe Checkout session to buy a plan.
+   *
+   * POST /api/v1/billing/checkout
+   */
+  async createCheckout(
+    params: CreateCheckoutParams = {},
+  ): Promise<CreateCheckoutResponse> {
+    return this.http.post<CreateCheckoutResponse>("/billing/checkout", params);
   }
 
   /**

@@ -7,6 +7,7 @@
  */
 
 import type { HttpClient } from "../utils/http.js";
+import { idSegment } from "../utils/path.js";
 import type {
   InboundWebhookDelivery,
   IngestCustomWebhookParams,
@@ -16,7 +17,12 @@ import type {
   ListInboundDeliveriesParams,
 } from "../types/webhook-ingestion.js";
 import { UnsupportedOperationError } from "../errors.js";
-import { toQueryTimestamp } from "../utils/paging.js";
+import type { ListPage } from "../types/common.js";
+import { hasMoreFromHeaders, toQueryTimestamp } from "../utils/paging.js";
+
+/** The API's default and largest page of `GET /webhooks/deliveries`. */
+const DELIVERIES_DEFAULT_LIMIT = 50;
+const DELIVERIES_MAX_LIMIT = 100;
 
 export class WebhookIngestionResource {
   constructor(private readonly http: HttpClient) {}
@@ -80,7 +86,7 @@ export class WebhookIngestionResource {
     };
 
     const raw = await this.http.post<IngestCustomWebhookResponse | string>(
-      `/webhooks/${orgId}/custom`,
+      `/webhooks/${idSegment(orgId, "organization id")}/custom`,
       params,
       { headers },
     );
@@ -102,14 +108,27 @@ export class WebhookIngestionResource {
    * Needs an API key without a queue restriction (a queue-scoped key gets a
    * 403 `AuthorizationError`). Entries carry no payload and no signature;
    * requests that were rejected are not logged. `limit` defaults to 50 (at
-   * most 100); an invalid filter is a 400 `ValidationError`.
+   * most 100); an invalid filter is a 400 `ValidationError`. Use
+   * {@link WebhookIngestionResource.listDeliveriesPage} to also learn whether
+   * another page follows.
    */
   async listDeliveries(
     params?: ListInboundDeliveriesParams,
   ): Promise<InboundWebhookDelivery[]> {
-    const rows = await this.http.get<InboundWebhookDelivery[]>(
+    return (await this.listDeliveriesPage(params)).data;
+  }
+
+  /**
+   * One page of {@link WebhookIngestionResource.listDeliveries} with `hasMore`
+   * from the `X-Has-More` header.
+   */
+  async listDeliveriesPage(
+    params?: ListInboundDeliveriesParams,
+  ): Promise<ListPage<InboundWebhookDelivery>> {
+    const response = await this.http.request<InboundWebhookDelivery[]>(
       "/webhooks/deliveries",
       {
+        method: "GET",
         params: {
           status: params?.status,
           since: toQueryTimestamp(params?.since),
@@ -119,6 +138,16 @@ export class WebhookIngestionResource {
         },
       },
     );
-    return rows ?? [];
+    const data = response.data ?? [];
+    return {
+      data,
+      hasMore: hasMoreFromHeaders(
+        response.headers,
+        data.length,
+        params?.limit,
+        DELIVERIES_DEFAULT_LIMIT,
+        DELIVERIES_MAX_LIMIT,
+      ),
+    };
   }
 }

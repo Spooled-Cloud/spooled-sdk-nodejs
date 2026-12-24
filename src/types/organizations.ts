@@ -6,13 +6,20 @@
 
 import type { PlanTier, JsonObject } from "./common.js";
 
-/** Full organization model */
+/** Full organization model. Optional fields are `null` when they are not set: check them with `== null`. */
 export interface Organization {
   id: string;
   name: string;
   slug: string;
   planTier: PlanTier;
   billingEmail?: string;
+  /** When the billing address was confirmed */
+  billingEmailVerifiedAt?: string | null;
+  /**
+   * A new billing address that waits for its code, see
+   * `organizations.verifyBillingEmail()`
+   */
+  pendingBillingEmail?: string | null;
   settings: JsonObject;
   customLimits?: JsonObject;
   stripeCustomerId?: string;
@@ -62,6 +69,13 @@ export interface UpdateOrganizationParams {
   name?: string;
   billingEmail?: string;
   settings?: JsonObject;
+}
+
+/** Answer to a step of confirming the billing address */
+export interface BillingEmailVerification {
+  status: "code_sent" | "verified" | (string & {});
+  /** Masked address the code was sent to, with `code_sent` */
+  emailSentTo?: string;
 }
 
 /** Organization usage and plan limits (GET /api/v1/organizations/usage) */

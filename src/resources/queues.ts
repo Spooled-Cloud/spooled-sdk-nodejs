@@ -5,6 +5,7 @@
  */
 
 import type { HttpClient } from "../utils/http.js";
+import { nameSegment } from "../utils/path.js";
 import type {
   QueueConfig,
   QueueConfigSummary,
@@ -29,7 +30,9 @@ export class QueuesResource {
    * Get queue configuration by name
    */
   async get(name: string): Promise<QueueConfig> {
-    return this.http.get<QueueConfig>(`/queues/${encodeURIComponent(name)}`);
+    return this.http.get<QueueConfig>(
+      `/queues/${nameSegment(name, "queue name")}`,
+    );
   }
 
   /**
@@ -40,7 +43,7 @@ export class QueuesResource {
     params: UpdateQueueConfigParams,
   ): Promise<QueueConfig> {
     return this.http.put<QueueConfig>(
-      `/queues/${encodeURIComponent(name)}/config`,
+      `/queues/${nameSegment(name, "queue name")}/config`,
       params,
     );
   }
@@ -50,7 +53,7 @@ export class QueuesResource {
    */
   async getStats(name: string): Promise<QueueStats> {
     return this.http.get<QueueStats>(
-      `/queues/${encodeURIComponent(name)}/stats`,
+      `/queues/${nameSegment(name, "queue name")}/stats`,
     );
   }
 
@@ -59,7 +62,7 @@ export class QueuesResource {
    */
   async pause(name: string, reason?: string): Promise<PauseQueueResponse> {
     return this.http.post<PauseQueueResponse>(
-      `/queues/${encodeURIComponent(name)}/pause`,
+      `/queues/${nameSegment(name, "queue name")}/pause`,
       reason ? { reason } : undefined,
     );
   }
@@ -69,7 +72,7 @@ export class QueuesResource {
    */
   async resume(name: string): Promise<ResumeQueueResponse> {
     return this.http.post<ResumeQueueResponse>(
-      `/queues/${encodeURIComponent(name)}/resume`,
+      `/queues/${nameSegment(name, "queue name")}/resume`,
     );
   }
 
@@ -83,7 +86,7 @@ export class QueuesResource {
    * queue's jobs (and DLQ rows) along with it.
    */
   async delete(name: string, options?: DeleteQueueOptions): Promise<void> {
-    await this.http.delete(`/queues/${encodeURIComponent(name)}`, {
+    await this.http.delete(`/queues/${nameSegment(name, "queue name")}`, {
       params: options?.deleteJobs ? { deleteJobs: true } : undefined,
     });
   }

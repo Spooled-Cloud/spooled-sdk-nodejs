@@ -4,12 +4,32 @@
  * Worker runtime for processing jobs from a queue.
  */
 
-import type { SpooledClient } from "../client.js";
-import { SDK_VERSION } from "../config.js";
-import { SpooledError } from "../errors.js";
+import { randomUUID } from "crypto";
+import { hostname as osHostname } from "os";
+import type { SpooledRestClient } from "../rest-client.js";
+import { DEFAULT_CONFIG, SDK_VERSION, definedOptions } from "../config.js";
+import {
+  ConflictError,
+  RateLimitError,
+  ServerError,
+  TimeoutError,
+  isRetryableError,
+} from "../errors.js";
 import type { JsonValue } from "../types/common.js";
 import type { ClaimedJob } from "../types/jobs.js";
-import { coerceFailureMessage } from "../utils/failure.js";
+import {
+  isAlreadyCompleted,
+  isAlreadyFailed,
+  isJobFinished,
+  isLeaseLost,
+  isNotFound,
+  isUnreachable,
+  isVerdict,
+  mayHaveArrived,
+} from "../utils/ack.js";
+import { coerceFailureMessage, describeThrown } from "../utils/failure.js";
+import type { RequestOptions } from "../utils/http.js";
+import { MAX_TIMER_MS, calculateDelay, withRetry } from "../utils/retry.js";
 import type {
   SpooledWorkerOptions,
   WorkerState,
@@ -19,7 +39,6 @@ import type {
   WorkerEventData,
   ActiveJob,
 } from "./types.js";
-import { hostname as osHostname } from "os";
 
 /** Default options */
 const DEFAULT_OPTIONS = {
@@ -31,8 +50,17 @@ const DEFAULT_OPTIONS = {
   shutdownTimeout: 30000,
 } as const;
 
-/** Event handler type */
+/**
+ * Options with every defaultable field filled in. `workerId` stays optional:
+ * without one, every start of a process registers a new worker.
+ */
+type ResolvedWorkerOptions = Required<Omit<SpooledWorkerOptions, "workerId">> &
+  Pick<SpooledWorkerOptions, "workerId">;
+
+/** Event handler type. What an async handler returns is awaited for errors. */
 type EventHandler<E extends WorkerEvent> = (data: WorkerEventData[E]) => void;
+
+type AckOperation = "complete" | "fail";
 
 /** Failure text sent when a handler outlives the job's `timeoutSeconds`. */
 const JOB_TIMEOUT_MESSAGE = "Job timeout exceeded";
@@ -40,14 +68,58 @@ const JOB_TIMEOUT_MESSAGE = "Job timeout exceeded";
 /** Failure text sent for a handler still running when the shutdown grace ends. */
 const SHUTDOWN_TIMEOUT_MESSAGE = "Worker shutdown timeout";
 
-/** Longest delay `setTimeout` accepts (a larger one fires immediately). */
-const MAX_TIMER_MS = 2 ** 31 - 1;
+/** How long `stop()` waits for the last answers once the grace period is over. */
+const LAST_ANSWERS_MS = 5000;
+
+/** Time a heartbeat or ack gets even when the lease should have ended already. */
+const MIN_ANSWER_MS = 5000;
+
+/** Heartbeat interval when the server names none. */
+const DEFAULT_WORKER_HEARTBEAT_SECS = 10;
+
+/** Shortest pause between two claims while the queue has more work. */
+const MIN_CLAIM_GAP_MS = 100;
+
+/** After a claim ran into the rate limit, claims keep to `pollInterval` this long. */
+const CALM_AFTER_LIMIT_MS = 30_000;
+
+/** Longest pause after failed claims or automatic starts, unless the server asks for more. */
+const MAX_CLAIM_PAUSE_MS = 10_000;
+
+/** Longest pause between two attempts to renew a lease or report a job. */
+const MAX_ACK_PAUSE_MS = 5000;
+
+/**
+ * A server that answers an ack with a 500 for this long will not take it. With
+ * the default lease of 30 seconds that leaves time to report the failure.
+ */
+const REFUSED_ACK_MS = 25_000;
+
+/** Attempts of one heartbeat or ack that may wait for their answers side by side. */
+const MAX_OPEN_ATTEMPTS = 4;
+
+/** The same warning is not repeated within this time. */
+const WARNING_INTERVAL_MS = 60_000;
 
 /** How a handler run ended. Decided once per execution. */
 type HandlerOutcome =
   | { kind: "returned"; value: JsonValue | void }
   | { kind: "threw"; error: unknown }
   | { kind: "timeout" };
+
+/** What became of a request that was sent until it got through. */
+type Delivery =
+  /** `sentAt`: when the attempt that got through was sent, on the clock of `now()` */
+  | { delivered: true; sentAt: number }
+  | {
+      delivered: false;
+      error: unknown;
+      /** An attempt before the one with this error may have reached the server */
+      doubtful: boolean;
+    };
+
+/** Milliseconds on a clock that does not jump when the system time is set. */
+const now = (): number => globalThis.performance.now();
 
 /**
  * Spooled Worker
@@ -72,55 +144,83 @@ type HandlerOutcome =
  * ```
  */
 export class SpooledWorker {
-  private readonly client: SpooledClient;
-  /**
-   * Options with every defaultable field filled in. `workerId` stays optional:
-   * there is no sensible default for it, and omitting it is what makes the
-   * server mint a UUID.
-   */
-  private readonly options: Required<Omit<SpooledWorkerOptions, "workerId">> &
-    Pick<SpooledWorkerOptions, "workerId">;
+  private readonly client: SpooledRestClient;
+  private readonly options: ResolvedWorkerOptions;
   private readonly debug: (msg: string, meta?: unknown) => void;
 
   private state: WorkerState = "idle";
   private workerId: string | null = null;
+  /**
+   * The id to register with. Generated here when the caller gives none, so that
+   * a registration whose answer got lost can be repeated without leaving a
+   * second worker behind.
+   */
+  private readonly registrationId: string;
   private handler: JobHandler | null = null;
   private activeJobs: Map<symbol, ActiveJob> = new Map();
-  private pollTimer: ReturnType<typeof setTimeout> | null = null;
-  private workerHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+  private autoStartTimer: ReturnType<typeof setImmediate> | null = null;
+  private startPromise: Promise<void> | null = null;
   private shutdownPromise: Promise<void> | null = null;
+
+  /** Aborted by stop(): ends every wait for the next attempt of something. */
+  private stopping = new AbortController();
+  /** Aborted when stop() no longer waits for a registration or a claim. */
+  private intake = new AbortController();
+  /**
+   * Everything that waits for the server, or for the next attempt. One
+   * controller each: Node 18 and 20 warn about a leak when more than ten
+   * requests listen to the same signal.
+   */
+  private readonly waiting = new Set<AbortController>();
+  /** Set when stop() is done: nothing of this run may outlive it. */
+  private ended: Error | null = null;
+
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the timer above fires. */
+  private nextPollAt = 0;
+  private lastPollAt = 0;
   /** The claim request currently on the wire, so a stop can wait for its jobs. */
   private pollInFlight: Promise<void> | null = null;
+  private failedPolls = 0;
+  /** Until then no claim follows another at once (on the clock of `now()`). */
+  private calmUntil = 0;
+  /** The last claim got as many jobs as it asked for: there are likely more. */
+  private moreWaiting = false;
+
+  private workerHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private workerHeartbeatInFlight: Promise<void> | null = null;
+
   /** Wakes the shutdown drain when the last active job has been acked. */
   private drainWaiter: (() => void) | null = null;
+
+  /** Warnings of the last minute, with the time they were given. */
+  private readonly recentWarnings = new Map<string, number>();
 
   // Event handlers
   private eventHandlers: Map<WorkerEvent, Set<EventHandler<WorkerEvent>>> =
     new Map();
 
-  constructor(client: SpooledClient, options: SpooledWorkerOptions) {
+  constructor(client: SpooledRestClient, options: SpooledWorkerOptions) {
     this.client = client;
-    this.options = {
-      ...DEFAULT_OPTIONS,
-      hostname: osHostname(),
-      workerType: "nodejs",
-      version: SDK_VERSION,
-      metadata: {},
-      ...options,
-    } as Required<Omit<SpooledWorkerOptions, "workerId">> &
-      Pick<SpooledWorkerOptions, "workerId">;
+    this.options = resolveWorkerOptions(options);
+    this.registrationId = this.options.workerId ?? randomUUID();
 
     // Get debug from client config
     const config = client.getConfig();
     this.debug = config.debug ?? (() => {});
 
     if (this.options.autoStart) {
-      // Defer to next tick to allow process() to be called. start() already
-      // reports a failed registration through the "error" event; the catch only
-      // keeps it from becoming an unhandled rejection that crashes the process.
-      setImmediate(() => {
-        this.start().catch((error) => {
+      // Defer to next tick to allow process() to be called.
+      this.autoStartTimer = setImmediate(() => {
+        this.autoStartTimer = null;
+        this.begin(true).catch((error) => {
           this.debug("Auto-start failed", error);
+          // A failed registration was reported already. This one never got that
+          // far: no handler, for example.
+          if (this.state === "idle") {
+            this.emit("error", { error: error as Error });
+          }
         });
       });
     }
@@ -162,7 +262,7 @@ export class SpooledWorker {
    * ```
    */
   process<TPayload = JsonValue>(handler: JobHandler<TPayload>): void {
-    if (this.state !== "idle") {
+    if (!this.canStart()) {
       throw new Error("Cannot set handler after worker has started");
     }
     // The handler is called with the claimed job's payload as-is; TPayload is
@@ -172,9 +272,26 @@ export class SpooledWorker {
 
   /**
    * Start the worker
+   *
+   * Registers the worker and begins to claim jobs. While the server cannot be
+   * reached, registration is retried within the client's `retry` settings; then
+   * the call rejects. It may be called again after that, and after `stop()`.
+   *
+   * When `stop()` is called meanwhile, the call resolves without having started
+   * the worker.
    */
   async start(): Promise<void> {
-    if (this.state !== "idle") {
+    this.cancelAutoStart();
+    return this.begin(false);
+  }
+
+  private canStart(): boolean {
+    return ["idle", "stopped", "error"].includes(this.state);
+  }
+
+  /** @param persistent - Nobody watches this start: keep trying. */
+  private async begin(persistent: boolean): Promise<void> {
+    if (!this.canStart()) {
       throw new Error(`Cannot start worker in state: ${this.state}`);
     }
 
@@ -183,28 +300,43 @@ export class SpooledWorker {
     }
 
     this.state = "starting";
+    this.stopping = new AbortController();
+    this.intake = new AbortController();
+    this.ended = null;
+    this.failedPolls = 0;
+    this.moreWaiting = false;
+
+    this.startPromise = this.registerAndRun(persistent);
+    try {
+      await this.startPromise;
+    } finally {
+      this.startPromise = null;
+    }
+  }
+
+  private async registerAndRun(persistent: boolean): Promise<void> {
     this.debug(`Starting worker for queue: ${this.options.queueName}`);
+    const { signal: stopping } = this.stopping;
 
     try {
-      // Register with the API
-      const registration = await this.client.workers.register({
-        queueName: this.options.queueName,
-        workerId: this.options.workerId,
-        hostname: this.options.hostname,
-        workerType: this.options.workerType,
-        maxConcurrency: this.options.concurrency,
-        metadata: this.options.metadata,
-        version: this.options.version,
-      });
-
+      const registration = await this.registerWithRetry(persistent);
       this.workerId = registration.id;
       this.debug(`Worker registered: ${this.workerId}`, registration);
 
+      if (stopping.aborted) {
+        return; // stop() is waiting for this, and deregisters
+      }
+
       // Start worker heartbeat
-      const heartbeatInterval = registration.heartbeatIntervalSecs * 1000;
-      this.workerHeartbeatTimer = setInterval(() => {
-        this.sendWorkerHeartbeat();
-      }, heartbeatInterval);
+      const { heartbeatIntervalSecs } = registration;
+      const heartbeatInterval =
+        (heartbeatIntervalSecs > 0
+          ? heartbeatIntervalSecs
+          : DEFAULT_WORKER_HEARTBEAT_SECS) * 1000;
+      this.workerHeartbeatTimer = setInterval(
+        () => this.beat(heartbeatInterval),
+        Math.min(heartbeatInterval, MAX_TIMER_MS),
+      );
 
       // Start polling
       this.state = "running";
@@ -212,11 +344,71 @@ export class SpooledWorker {
         workerId: this.workerId,
         queueName: this.options.queueName,
       });
-      this.schedulePoll();
+      this.schedulePoll(this.options.pollInterval);
     } catch (error) {
+      if (stopping.aborted) {
+        this.debug("Stopped before the worker was registered", error);
+        return;
+      }
       this.state = "error";
       this.emit("error", { error: error as Error });
       throw error;
+    }
+  }
+
+  private register(workerId: string) {
+    return this.client.workers.register(
+      {
+        queueName: this.options.queueName,
+        workerId,
+        hostname: this.options.hostname,
+        workerType: this.options.workerType,
+        maxConcurrency: this.options.concurrency,
+        metadata: this.options.metadata,
+        version: this.options.version,
+      },
+      // One request at a time: the waits in between belong to the worker, so
+      // that stop() can end them.
+      { signal: this.intake.signal, skipRetry: true },
+    );
+  }
+
+  private registerWithRetry(persistent: boolean) {
+    const retry = {
+      ...DEFAULT_CONFIG.retry,
+      ...definedOptions(this.client.getConfig().retry),
+    };
+    if (persistent) {
+      retry.maxRetries = Infinity;
+      retry.maxDelay = Math.min(retry.maxDelay, MAX_CLAIM_PAUSE_MS);
+    }
+    return withRetry(() => this.register(this.registrationId), {
+      signal: this.stopping.signal,
+      config: {
+        ...retry,
+        // A plan's worker limit clears by itself, but not soon: the place of a
+        // worker that crashed is free again after about two minutes.
+        retryOn: (error) =>
+          error instanceof RateLimitError
+            ? persistent || !error.isQuota
+            : isRetryableError(error) || isUnreachable(error),
+      },
+      onRetry: (attempt, error, delayMs) => {
+        this.debug(`Registration failed, attempt ${attempt}`, {
+          error,
+          delayMs,
+        });
+        if (persistent) {
+          this.emit("error", { error });
+        }
+      },
+    });
+  }
+
+  private cancelAutoStart(): void {
+    if (this.autoStartTimer) {
+      clearImmediate(this.autoStartTimer);
+      this.autoStartTimer = null;
     }
   }
 
@@ -228,27 +420,30 @@ export class SpooledWorker {
    * that throws fails it, even though a stop was requested meanwhile; its
    * `signal` is NOT aborted during the grace period. Only handlers still
    * running when the timeout ends are aborted and failed with "Worker shutdown
-   * timeout". The worker deregisters last, because deregistering returns every
-   * job the worker still holds to the queue.
+   * timeout". The worker deregisters last.
+   *
+   * A server that does not answer cannot hold it up: the call takes at most
+   * `shutdownTimeout` and 5 seconds. Calling it again returns the same promise;
+   * calling it during `start()` ends the start.
    */
   async stop(): Promise<void> {
-    if (this.state !== "running") {
-      return;
+    this.cancelAutoStart();
+    if (!this.shutdownPromise) {
+      if (this.state !== "running" && this.state !== "starting") {
+        return;
+      }
+      this.shutdownPromise = this.doStop().finally(() => {
+        this.shutdownPromise = null;
+      });
     }
-
-    // Deduplicate concurrent stop calls
-    if (this.shutdownPromise) {
-      return this.shutdownPromise;
-    }
-
-    this.shutdownPromise = this.doStop();
     return this.shutdownPromise;
   }
 
   private async doStop(): Promise<void> {
-    const deadline = Date.now() + this.options.shutdownTimeout;
+    const deadline = now() + this.options.shutdownTimeout;
     this.state = "stopping";
     this.debug("Stopping worker...");
+    this.stopping.abort();
 
     // Stop polling
     if (this.pollTimer) {
@@ -256,12 +451,14 @@ export class SpooledWorker {
       this.pollTimer = null;
     }
 
+    // A registration already on the wire gives the worker a place to give back.
+    await settledBy(deadline, this.startPromise);
+
     // A claim already on the wire still returns jobs this worker now holds
     // leases for. Let it land first so they join the drain below instead of
     // starting after the worker has deregistered.
-    if (this.pollInFlight) {
-      await this.pollInFlight;
-    }
+    await settledBy(deadline, this.pollInFlight);
+    this.intake.abort();
 
     // Drain: the worker heartbeat and every job heartbeat keep running while
     // handlers finish, so neither the worker nor a lease expires mid-drain.
@@ -269,45 +466,62 @@ export class SpooledWorker {
       this.debug(
         `Waiting for ${this.activeJobs.size} active jobs to complete...`,
       );
-
-      await this.waitForDrain(Math.max(0, deadline - Date.now()));
-
-      // Whatever is still running outlived the grace period: abort and fail it.
-      // A job whose handler returned just before the deadline is already
-      // settled (its ack is in flight) and is awaited below, not failed.
-      const stragglers = Array.from(this.activeJobs.values()).filter(
-        (active) => !active.settled,
+      await settledBy(
+        deadline,
+        new Promise<void>((resolve) => (this.drainWaiter = resolve)),
       );
-      await Promise.all(stragglers.map((active) => this.abandonJob(active)));
-
-      // Acks already on the wire must land before the worker deregisters,
-      // otherwise deregistering re-queues a job that was just finished.
-      await Promise.all(
-        Array.from(this.activeJobs.values()).map((active) => active.ack),
-      );
+      this.drainWaiter = null;
     }
+
+    // The grace period is over; what is left are requests, not handlers.
+    const lastAnswer = now() + LAST_ANSWERS_MS;
+
+    // Whatever is still running outlived the grace period: abort and fail it.
+    // A job whose handler returned just before the deadline is already
+    // settled (its ack is in flight) and is only awaited, not failed. Acks
+    // must land before the worker deregisters.
+    const unfinished = Array.from(this.activeJobs.values());
+    const acks = Promise.all(
+      unfinished.map((active) =>
+        active.settled ? active.ack : this.abandonJob(active),
+      ),
+    );
+    await settledBy(lastAnswer, acks);
 
     // Stop worker heartbeat
     if (this.workerHeartbeatTimer) {
       clearInterval(this.workerHeartbeatTimer);
       this.workerHeartbeatTimer = null;
     }
+    // One on the wire may be about to register the worker again.
+    await settledBy(lastAnswer, this.workerHeartbeatInFlight);
 
     // Deregister worker
     const workerId = this.workerId;
     if (workerId) {
       try {
-        await this.client.workers.deregister(workerId);
+        await this.answerWithin(Math.max(lastAnswer - now(), 1000), (signal) =>
+          this.client.workers.deregister(workerId, { signal }),
+        );
         this.debug("Worker deregistered");
       } catch (error) {
         this.debug("Failed to deregister worker", error);
       }
     }
 
+    // End what still waits for an answer; an ack among it reports that it
+    // could not be delivered.
+    const ended = new TimeoutError(
+      "The worker stopped before the server answered",
+    );
+    this.ended = ended;
+    this.waiting.forEach((controller) => controller.abort(ended));
+    await acks;
+    this.activeJobs.forEach((active) => this.cleanupJob(active));
+
     this.state = "stopped";
     this.workerId = null;
     this.emit("stopped", { workerId: workerId ?? "", reason: "graceful" });
-    this.shutdownPromise = null;
   }
 
   /**
@@ -338,33 +552,260 @@ export class SpooledWorker {
     data: WorkerEventData[E],
   ): void {
     const handlers = this.eventHandlers.get(event);
-    if (handlers) {
-      handlers.forEach((handler) => {
-        try {
-          handler(data);
-        } catch (error) {
-          this.debug("Event handler error", { event, error });
-        }
-      });
+    if (event === "error" && !handlers?.size) {
+      this.warnUnheard((data as WorkerEventData["error"]).error);
+    }
+    const report = (error: unknown) =>
+      this.debug("Event handler error", { event, error });
+    handlers?.forEach((handler) => {
+      try {
+        // An async listener returns a promise although its type says void.
+        const result: unknown = handler(data);
+        Promise.resolve(result).catch(report);
+      } catch (error) {
+        report(error);
+      }
+    });
+  }
+
+  /** An error without a listener must not disappear without a trace. */
+  private warnUnheard(error: unknown): void {
+    const text = `Spooled worker for queue "${this.options.queueName}": ${describeThrown(error)}`;
+    const at = now();
+    for (const [given, since] of this.recentWarnings) {
+      if (at - since >= WARNING_INTERVAL_MS) this.recentWarnings.delete(given);
+    }
+    if (this.recentWarnings.has(text)) return;
+    this.recentWarnings.set(text, at);
+    process.emitWarning(
+      `${text} (listen with worker.on("error", ...) to handle this)`,
+      "SpooledWorkerWarning",
+    );
+  }
+
+  /**
+   * Call the server, and give up after `limitMs` or when the worker has
+   * stopped, even if the call does not react to its signal.
+   */
+  private async answerWithin<T>(
+    limitMs: number,
+    call: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    return this.untilEnded(async (controller) => {
+      const { signal } = controller;
+      const timer = setTimeout(
+        () =>
+          controller.abort(
+            new TimeoutError(
+              `No answer within ${Math.round(limitMs)}ms`,
+              limitMs,
+            ),
+          ),
+        Math.min(limitMs, MAX_TIMER_MS),
+      );
+      try {
+        return await Promise.race([
+          call(signal),
+          new Promise<never>((_resolve, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason);
+            }
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  }
+
+  /** Run something that stop() aborts through the controller if it lasts. */
+  private async untilEnded<T>(
+    wait: (controller: AbortController) => Promise<T>,
+    controller = new AbortController(),
+  ): Promise<T> {
+    if (this.ended) {
+      controller.abort(this.ended);
+    }
+    this.waiting.add(controller);
+    try {
+      return await wait(controller);
+    } finally {
+      this.waiting.delete(controller);
     }
   }
 
-  private schedulePoll(): void {
+  /**
+   * Send a request that has to get through while a lease lasts, again and again
+   * if need be.
+   *
+   * An attempt without an answer may be on a dead connection, so after half of
+   * the time left another one goes out. It goes out beside the first, which is
+   * not cut off: the server may only be slow, or the result large, and every
+   * attempt would then end the same way.
+   *
+   * @param leaseEnd - When the lease ends, as far as known by now. The last
+   *   attempt goes out then at the latest and has 5 seconds.
+   * @param mayPass - Whether the same request may succeed later
+   * @param controller - Aborts it from outside
+   */
+  private async deliver(
+    send: (options: RequestOptions) => Promise<unknown>,
+    leaseEnd: () => number,
+    mayPass: (error: unknown, attempt: number) => boolean,
+    controller?: AbortController,
+  ): Promise<Delivery> {
+    return this.untilEnded(async (over) => {
+      const { signal } = over;
+      const aborted = new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      const open = new Set<Promise<void>>();
+      const answers: Array<{ sentAt: number; failure?: { error: unknown } }> =
+        [];
+      const startedAt = now();
+      let attempt = 0;
+      let sentAt = startedAt;
+      let nextAt = startedAt;
+      let lastError: { error: unknown } | undefined;
+      let doubtful = false;
+      const undelivered = (error: unknown): Delivery => ({
+        delivered: false,
+        error,
+        doubtful,
+      });
+
+      const sendOnce = async (at: number): Promise<void> => {
+        try {
+          await send({ signal, skipRetry: true });
+          answers.push({ sentAt: at });
+        } catch (error) {
+          answers.push({ sentAt: at, failure: { error } });
+        }
+      };
+
+      try {
+        while (!signal.aborted) {
+          if (now() >= nextAt && open.size < MAX_OPEN_ATTEMPTS) {
+            doubtful ||= open.size > 0;
+            attempt++;
+            sentAt = now();
+            nextAt =
+              sentAt + Math.max(MIN_ANSWER_MS, (leaseEnd() - sentAt) / 2);
+            const run = sendOnce(sentAt).then(() => void open.delete(run));
+            open.add(run);
+          }
+          const giveUpAt = () => Math.max(leaseEnd(), sentAt + MIN_ANSWER_MS);
+          if (answers.length === 0) {
+            const wakeAt =
+              open.size < MAX_OPEN_ATTEMPTS
+                ? Math.min(nextAt, giveUpAt())
+                : giveUpAt();
+            await settledBy(wakeAt, Promise.race([aborted, ...open]));
+          }
+
+          const answer = answers.shift();
+          if (answer && !answer.failure) {
+            return { delivered: true, sentAt: answer.sentAt };
+          }
+          if (signal.aborted) break;
+          if (answer?.failure) {
+            lastError = answer.failure;
+            const { error } = lastError;
+            if (!mayPass(error, attempt)) return undelivered(error);
+            doubtful ||= mayHaveArrived(error);
+            const at = now();
+            if (at < leaseEnd()) {
+              nextAt = Math.min(at + ackPause(error, attempt), leaseEnd());
+            } else if (open.size > 0) {
+              nextAt = Infinity;
+            } else {
+              return undelivered(error);
+            }
+          } else if (now() >= giveUpAt()) {
+            const waited = Math.round(now() - startedAt);
+            return undelivered(
+              lastError
+                ? lastError.error
+                : new TimeoutError(`No answer within ${waited}ms`, waited),
+            );
+          }
+        }
+        return undelivered(lastError ? lastError.error : signal.reason);
+      } finally {
+        over.abort(); // the attempts that are still open
+      }
+    }, controller);
+  }
+
+  private schedulePoll(delayMs: number): void {
     if (this.state !== "running") {
       return;
     }
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+    }
 
-    this.pollTimer = setTimeout(() => {
-      this.pollTimer = null;
-      const run = this.poll();
-      this.pollInFlight = run;
-      const done = () => {
-        if (this.pollInFlight === run) {
-          this.pollInFlight = null;
-        }
-      };
-      run.then(done, done);
-    }, this.options.pollInterval);
+    this.nextPollAt = now() + delayMs;
+    this.pollTimer = setTimeout(
+      () => {
+        this.pollTimer = null;
+        const run = this.poll();
+        this.pollInFlight = run;
+        const done = () => {
+          if (this.pollInFlight === run) {
+            this.pollInFlight = null;
+          }
+        };
+        run.then(done, done);
+      },
+      Math.min(delayMs, MAX_TIMER_MS),
+    );
+  }
+
+  /** When to claim next, if the last claim did not fail. */
+  private pollDelay(): number {
+    const { concurrency, pollInterval } = this.options;
+    const free = concurrency - this.activeJobs.size;
+    if (
+      !this.moreWaiting ||
+      // A claim is a request too: make it once it can fill half of the slots.
+      free < Math.ceil(concurrency / 2) ||
+      !this.mayHurry()
+    ) {
+      return pollInterval;
+    }
+    const gap = Math.min(MIN_CLAIM_GAP_MS, pollInterval);
+    return Math.max(0, this.lastPollAt + gap - now());
+  }
+
+  /**
+   * Whether a claim may follow a full one at once.
+   *
+   * Not with a `pollInterval` above the default: it is there to slow the worker
+   * down. And not while the rate limit is short: everything else that uses the
+   * organization's API keys draws on it too.
+   */
+  private mayHurry(): boolean {
+    if (this.options.pollInterval > DEFAULT_OPTIONS.pollInterval) return false;
+    if (now() < this.calmUntil) return false;
+    // A client made by hand, for a test, may not have the method.
+    const { limit, remaining } = this.client.getRateLimitInfo?.() ?? {};
+    return (
+      limit === undefined || remaining === undefined || remaining >= limit / 2
+    );
+  }
+
+  /** A slot became free: do not wait for the interval while jobs are waiting. */
+  private pollSooner(): void {
+    if (this.pollTimer && this.moreWaiting) {
+      const delay = this.pollDelay();
+      if (now() + delay < this.nextPollAt) {
+        this.schedulePoll(delay);
+      }
+    }
   }
 
   private async poll(): Promise<void> {
@@ -375,33 +816,78 @@ export class SpooledWorker {
     // Check if we have capacity
     const availableSlots = this.options.concurrency - this.activeJobs.size;
     if (availableSlots <= 0) {
-      this.schedulePoll();
+      this.schedulePoll(this.options.pollInterval);
       return;
     }
 
+    const { signal } = this.intake;
+    const claimedAt = now();
+    this.lastPollAt = claimedAt;
+    let delay: number;
     try {
       // Claim jobs
-      const result = await this.client.jobs.claim({
-        queueName: this.options.queueName,
-        workerId: this.workerId,
-        limit: availableSlots,
-        leaseDurationSecs: this.options.leaseDuration,
-      });
+      const result = await this.client.jobs.claim(
+        {
+          queueName: this.options.queueName,
+          workerId: this.workerId,
+          limit: availableSlots,
+          leaseDurationSecs: this.options.leaseDuration,
+        },
+        { signal, skipRetry: true },
+      );
+      if (signal.aborted) {
+        this.debug("Claim answered after the stop; its jobs will be requeued");
+        return;
+      }
+
+      this.failedPolls = 0;
+      this.moreWaiting = result.jobs.length >= availableSlots;
 
       // Process claimed jobs
       for (const job of result.jobs) {
-        this.processJob(job);
+        this.processJob(job, claimedAt);
       }
+      delay = this.pollDelay();
     } catch (error) {
+      if (signal.aborted) {
+        return;
+      }
       this.debug("Poll failed", error);
-      this.emit("error", { error: error as Error });
+      delay = this.delayAfterFailedPoll(error);
     }
 
     // Schedule next poll
-    this.schedulePoll();
+    this.schedulePoll(delay);
   }
 
-  private processJob(job: ClaimedJob): void {
+  private delayAfterFailedPoll(error: unknown): number {
+    const { pollInterval } = this.options;
+    this.failedPolls++;
+    this.moreWaiting = false;
+
+    const retryAfter = retryAfterMs(error);
+    const isPassingLimit = error instanceof RateLimitError && !error.isQuota;
+    if (error instanceof RateLimitError) {
+      this.calmUntil = now() + CALM_AFTER_LIMIT_MS;
+    }
+    // A rate limit that clears after a few waits is routine, not an error.
+    if (!isPassingLimit || this.failedPolls > DEFAULT_CONFIG.retry.maxRetries) {
+      this.emit("error", { error: error as Error });
+    }
+
+    const pause = calculateDelay(this.failedPolls, {
+      ...DEFAULT_CONFIG.retry,
+      baseDelay: Math.max(pollInterval, MIN_CLAIM_GAP_MS),
+      maxDelay: Math.max(pollInterval, MAX_CLAIM_PAUSE_MS),
+    });
+    return Math.max(
+      pause,
+      // A proxy's maintenance page may ask for hours: look again every minute.
+      isPassingLimit ? retryAfter : Math.min(retryAfter, 60_000),
+    );
+  }
+
+  private processJob(job: ClaimedJob, claimedAt = now()): void {
     this.emit("job:claimed", { jobId: job.id, queueName: job.queueName });
 
     const abortController = new AbortController();
@@ -411,19 +897,27 @@ export class SpooledWorker {
       startedAt: new Date(),
       abortController,
       settled: false,
+      leaseUntil: claimedAt + this.leaseMs(),
     };
 
     this.activeJobs.set(activeJob.executionId, activeJob);
 
     // Capture the immutable execution so a replacement lease cannot be borrowed.
-    const heartbeatInterval =
-      this.options.leaseDuration * this.options.heartbeatFraction * 1000;
-    activeJob.heartbeatTimer = setInterval(() => {
-      this.sendJobHeartbeat(activeJob);
-    }, heartbeatInterval);
+    this.scheduleJobHeartbeat(activeJob, claimedAt + this.heartbeatMs());
 
     // Execute handler
-    this.executeHandler(activeJob);
+    this.executeHandler(activeJob).catch((error) => {
+      this.debug(`Execution of job ${job.id} failed`, error);
+      this.emit("error", { error: error as Error });
+    });
+  }
+
+  private leaseMs(): number {
+    return this.options.leaseDuration * 1000;
+  }
+
+  private heartbeatMs(): number {
+    return this.leaseMs() * this.options.heartbeatFraction;
   }
 
   private async executeHandler(activeJob: ActiveJob): Promise<void> {
@@ -451,8 +945,8 @@ export class SpooledWorker {
     try {
       const outcome = await this.runHandler(activeJob, context);
 
-      // A lost lease (heartbeat 409) means another worker may already be
-      // running this job. Acking it would 409 and must not happen.
+      // A lost lease means another worker may already be running this job.
+      // Acking it would be refused and must not happen.
       if (activeJob.leaseLost) {
         this.debug(`Job ${job.id} lost its lease; dropping late result`);
         return;
@@ -478,9 +972,7 @@ export class SpooledWorker {
         case "threw":
           activeJob.ack = this.failJob(
             activeJob,
-            outcome.error instanceof Error
-              ? outcome.error.message
-              : String(outcome.error),
+            describeThrown(outcome.error),
           );
           break;
         case "timeout":
@@ -552,33 +1044,39 @@ export class SpooledWorker {
     activeJob: ActiveJob,
     result?: JsonValue,
   ): Promise<void> {
-    if (!this.workerId || activeJob.leaseLost) return;
     const { job } = activeJob;
 
-    try {
-      await this.client.jobs.complete(job.id, {
-        workerId: this.workerId,
-        result,
-        ...(job.leaseId != null && { leaseId: job.leaseId }),
-      });
+    // Without this the job would stay `processing` until its lease ran out, and
+    // then run again to the same end.
+    const problem = encodingProblem(result);
+    if (problem !== undefined) {
+      return this.failJob(
+        activeJob,
+        `The job result cannot be written as JSON: ${problem}`,
+      );
+    }
 
+    const outcome = await this.settle(
+      activeJob,
+      "complete",
+      isAlreadyCompleted,
+      (params, options) =>
+        this.client.jobs.complete(job.id, { ...params, result }, options),
+    );
+    if (outcome === "recorded") {
       this.emit("job:completed", {
         jobId: job.id,
         queueName: job.queueName,
         result,
       });
-    } catch (error) {
-      // The lease was reclaimed between the handler returning and the ack.
-      // The result belongs to whoever holds the job now; this is not a
-      // worker failure.
-      if (isLeaseExpired(error)) {
-        this.noteLeaseLost(activeJob, error);
-        return;
+    } else if (outcome !== "lost") {
+      if (isRefusedResult(outcome)) {
+        return this.failJob(
+          activeJob,
+          `The server did not accept the job result: ${outcome.message}`,
+        );
       }
-      // The ack was already retried by the HTTP layer; what is left is a job
-      // that finished but could not be reported.
-      this.debug(`Failed to complete job ${job.id}`, error);
-      this.emit("error", { error: error as Error });
+      this.reportUnsettled(activeJob, outcome);
     }
   }
 
@@ -586,35 +1084,83 @@ export class SpooledWorker {
     activeJob: ActiveJob,
     errorMessage: string,
   ): Promise<void> {
-    if (!this.workerId || activeJob.leaseLost) return;
     const { job } = activeJob;
-
-    const willRetry = job.retryCount < job.maxRetries;
-    // The API rejects empty or over-long failure text with a 400, which would
-    // leave the job processing until its lease expired.
     const message = coerceFailureMessage(errorMessage);
 
-    try {
-      await this.client.jobs.fail(job.id, {
-        workerId: this.workerId,
-        error: message,
-        ...(job.leaseId != null && { leaseId: job.leaseId }),
-      });
-
+    const outcome = await this.settle(
+      activeJob,
+      "fail",
+      isAlreadyFailed,
+      (params, options) =>
+        this.client.jobs.fail(job.id, { ...params, error: message }, options),
+    );
+    if (outcome === "recorded") {
       this.emit("job:failed", {
         jobId: job.id,
         queueName: job.queueName,
         error: message,
-        willRetry,
+        willRetry: job.retryCount < job.maxRetries,
       });
-    } catch (error) {
-      if (isLeaseExpired(error)) {
-        this.noteLeaseLost(activeJob, error);
-        return;
-      }
-      this.debug(`Failed to fail job ${job.id}`, error);
-      this.emit("error", { error: error as Error });
+    } else if (outcome !== "lost") {
+      this.reportUnsettled(activeJob, outcome);
     }
+  }
+
+  /** The job is over but the server does not know: it will run again. */
+  private reportUnsettled(activeJob: ActiveJob, error: Error): void {
+    this.debug(`Could not report the end of job ${activeJob.job.id}`, error);
+    this.emit("error", { error });
+  }
+
+  /**
+   * Report the end of a job, for as long as its lease may last.
+   *
+   * The result exists only here. A server that is away for a moment must not
+   * cost it, so the request is repeated until the server answers or the lease
+   * has ended. The job's heartbeat goes on meanwhile.
+   */
+  private async settle(
+    activeJob: ActiveJob,
+    operation: AckOperation,
+    isAlreadyRecorded: (error: unknown) => boolean,
+    send: (
+      params: { workerId: string; leaseId?: string },
+      options: RequestOptions,
+    ) => Promise<unknown>,
+  ): Promise<"recorded" | "lost" | Error> {
+    const { workerId } = this;
+    if (!workerId || activeJob.leaseLost) return "lost";
+    const { leaseId } = activeJob.job;
+    const params = { workerId, ...(leaseId != null && { leaseId }) };
+
+    // Heartbeats that get through do not prolong this for ever, but a slow
+    // answer has as long as the client allows any other.
+    const timeout = this.client.getConfig().timeout ?? DEFAULT_CONFIG.timeout;
+    const startedAt = now();
+    const latest = startedAt + Math.max(this.leaseMs(), timeout);
+
+    const outcome = await this.deliver(
+      (options) => send(params, options),
+      () => Math.min(activeJob.leaseUntil ?? latest, latest),
+      (error, attempt) => {
+        this.debug(`Attempt ${attempt} to ${operation} job failed`, error);
+        return (
+          isUnreachable(error) ||
+          (error instanceof ServerError && now() - startedAt < REFUSED_ACK_MS)
+        );
+      },
+    );
+    if (outcome.delivered) return "recorded";
+
+    // The answer to an earlier attempt got lost, not the attempt itself.
+    if (outcome.doubtful && isAlreadyRecorded(outcome.error)) {
+      return "recorded";
+    }
+    if (isLeaseLost(outcome.error)) {
+      this.noteLeaseLost(activeJob, outcome.error, operation);
+      return "lost";
+    }
+    return toError(outcome.error);
   }
 
   private clearTimeoutTimer(activeJob: ActiveJob): void {
@@ -625,10 +1171,8 @@ export class SpooledWorker {
   }
 
   private cleanupJob(activeJob: ActiveJob): void {
-    if (activeJob.heartbeatTimer) {
-      clearInterval(activeJob.heartbeatTimer);
-      activeJob.heartbeatTimer = undefined;
-    }
+    this.clearHeartbeatTimer(activeJob);
+    activeJob.renewal?.abort();
     this.clearTimeoutTimer(activeJob);
 
     if (this.activeJobs.get(activeJob.executionId) === activeJob) {
@@ -636,117 +1180,277 @@ export class SpooledWorker {
       if (this.activeJobs.size === 0) {
         this.drainWaiter?.();
       }
+      this.pollSooner();
     }
   }
 
+  private clearHeartbeatTimer(activeJob: ActiveJob): void {
+    if (activeJob.heartbeatTimer) {
+      clearTimeout(activeJob.heartbeatTimer);
+      activeJob.heartbeatTimer = undefined;
+    }
+  }
+
+  /** @param at - On the clock of `now()` */
+  private scheduleJobHeartbeat(activeJob: ActiveJob, at: number): void {
+    // The job may have ended while its last heartbeat was on the wire.
+    if (!this.activeJobs.has(activeJob.executionId)) return;
+    this.clearHeartbeatTimer(activeJob);
+    activeJob.heartbeatTimer = setTimeout(
+      () => {
+        activeJob.heartbeatTimer = undefined;
+        void this.sendJobHeartbeat(activeJob);
+      },
+      Math.max(0, at - now()),
+    );
+  }
+
+  /**
+   * Renew the lease, and plan the next renewal.
+   *
+   * It is tried until the lease ends. Without an answer by then the job counts
+   * as lost, because the server now gives it to somebody else.
+   */
   private async sendJobHeartbeat(activeJob: ActiveJob): Promise<void> {
     if (!this.workerId || activeJob.leaseLost) return;
-
+    const { workerId } = this;
     const { job } = activeJob;
+    const leaseUntil = activeJob.leaseUntil ?? now() + this.leaseMs();
+    const isOver = (error: unknown) =>
+      isLeaseLost(error) || isJobFinished(error);
 
-    try {
-      await this.client.jobs.heartbeat(job.id, {
-        workerId: this.workerId,
-        leaseDurationSecs: this.options.leaseDuration,
-        ...(job.leaseId != null && { leaseId: job.leaseId }),
-      });
-    } catch (error) {
-      // 409 LEASE_EXPIRED means this worker no longer holds the job: the
-      // lease timed out, or the lease_id does not match. The scheduler has
-      // already made the job claimable again, so the handler has to stop
-      // and this execution must not ack it. Any other failure is only
-      // logged; the next beat may still renew the lease in time.
-      if (isLeaseExpired(error)) {
-        this.noteLeaseLost(activeJob, error);
-        return;
-      }
-      this.debug(`Job heartbeat failed for ${job.id}`, error);
+    activeJob.renewal = new AbortController();
+    const outcome = await this.deliver(
+      (options) =>
+        this.client.jobs.heartbeat(
+          job.id,
+          {
+            workerId,
+            leaseDurationSecs: this.options.leaseDuration,
+            ...(job.leaseId != null && { leaseId: job.leaseId }),
+          },
+          options,
+        ),
+      () => leaseUntil,
+      (error) => {
+        this.debug(`Job heartbeat failed for ${job.id}`, error);
+        return !isOver(error);
+      },
+      activeJob.renewal,
+    );
+    // The job ended while its last heartbeat was on the wire.
+    if (!this.activeJobs.has(activeJob.executionId)) return;
+
+    if (outcome.delivered) {
+      activeJob.leaseUntil = outcome.sentAt + this.leaseMs();
+      this.scheduleJobHeartbeat(activeJob, outcome.sentAt + this.heartbeatMs());
+      return;
     }
+    // Its ack is on the wire and may be what ended the lease. The answer to the
+    // ack decides; there is nothing left to renew.
+    if (activeJob.settled) return;
+    this.noteLeaseLost(
+      activeJob,
+      isOver(outcome.error)
+        ? outcome.error
+        : new ConflictError(
+            `Job lease ended before a heartbeat got through: ${describeThrown(outcome.error)}`,
+            "LEASE_EXPIRED",
+          ),
+      "heartbeat",
+    );
   }
 
   /**
    * The lease is gone. Abort the handler if it listens, stop renewing, and
    * refuse a later complete/fail with the stale lease.
    */
-  private noteLeaseLost(activeJob: ActiveJob, error: unknown): void {
+  private noteLeaseLost(
+    activeJob: ActiveJob,
+    cause: unknown,
+    operation: "heartbeat" | AckOperation,
+  ): void {
     if (activeJob.leaseLost) return;
     activeJob.leaseLost = true;
-    if (activeJob.heartbeatTimer) {
-      clearInterval(activeJob.heartbeatTimer);
-      activeJob.heartbeatTimer = undefined;
-    }
-    // A timeout must not fail the job after the lease has been reclaimed.
-    this.clearTimeoutTimer(activeJob);
-    const reason =
-      error instanceof Error ? error : new Error("Job lease expired");
-    activeJob.abortController.abort(reason);
-    this.debug(
-      `Job lease lost for ${activeJob.job.id}; stopping handler`,
-      error,
-    );
-    // Free the slot now. The abort is only a hint: a handler that ignores it
-    // (or whose I/O never returns) would otherwise hold a concurrency slot
-    // forever, since the timeout above no longer settles it. Its late result
-    // is dropped by the leaseLost check in executeHandler.
+    const { job } = activeJob;
+    const error = toError(cause);
+    this.debug(`Job lease lost for ${job.id}; stopping handler`, error);
+    // Free the slot now, and stop the timers: a timeout must not fail a job
+    // that somebody else holds. The abort is only a hint: a handler that ignores
+    // it (or whose I/O never returns) would otherwise hold a concurrency slot
+    // forever. Its late result is dropped by the leaseLost check in
+    // executeHandler.
     activeJob.settled = true;
+    activeJob.abortController.abort(error);
     this.cleanupJob(activeJob);
+    this.emit("job:lease_lost", {
+      jobId: job.id,
+      queueName: job.queueName,
+      leaseId: job.leaseId,
+      operation,
+      error,
+    });
   }
 
-  private async sendWorkerHeartbeat(): Promise<void> {
+  /** Send the worker's heartbeat, unless the last one is still on the wire. */
+  private beat(timeoutMs: number): void {
+    if (this.workerHeartbeatInFlight) return;
+    const beat = this.sendWorkerHeartbeat(timeoutMs).finally(() => {
+      this.workerHeartbeatInFlight = null;
+    });
+    this.workerHeartbeatInFlight = beat;
+  }
+
+  private async sendWorkerHeartbeat(timeoutMs: number): Promise<void> {
     // Keep beating through the shutdown drain: a long `shutdownTimeout` would
     // otherwise let the stale-worker reaper take the worker (and its jobs).
-    if (
-      !this.workerId ||
-      (this.state !== "running" && this.state !== "stopping")
-    ) {
+    const { workerId } = this;
+    if (!workerId || (this.state !== "running" && this.state !== "stopping")) {
       return;
     }
 
     try {
-      await this.client.workers.heartbeat(this.workerId, {
-        currentJobs: this.activeJobs.size,
-        status: "healthy",
-      });
+      await this.answerWithin(timeoutMs, (signal) =>
+        this.client.workers.heartbeat(
+          workerId,
+          {
+            currentJobs: this.activeJobs.size,
+            status: "healthy",
+          },
+          { signal, skipRetry: true }, // the next beat is the retry
+        ),
+      );
     } catch (error) {
       this.debug("Worker heartbeat failed", error);
+      // The server has forgotten the worker (removed after days offline, or by
+      // hand). Jobs still flow, but the worker is missing everywhere else.
+      if (isNotFound(error) && this.state === "running") {
+        await this.registerAgain(workerId);
+      }
     }
   }
 
-  /**
-   * Resolve once no job is active, or after `timeoutMs`. The timer is always
-   * cleared, so a clean stop leaves nothing that keeps the process alive.
-   */
-  private waitForDrain(timeoutMs: number): Promise<void> {
-    if (this.activeJobs.size === 0) {
-      return Promise.resolve();
+  private async registerAgain(workerId: string): Promise<void> {
+    try {
+      // The same id: running jobs are leased to it.
+      await this.answerWithin(MIN_ANSWER_MS, () => this.register(workerId));
+      this.debug(`Worker registered again: ${workerId}`);
+    } catch (error) {
+      this.debug("Registering the worker again failed", error);
+      if (!this.stopping.signal.aborted) {
+        this.emit("error", { error: toError(error) });
+      }
     }
-    return new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        this.drainWaiter = null;
-        resolve();
-      }, timeoutMs);
-      this.drainWaiter = () => {
-        clearTimeout(timer);
-        this.drainWaiter = null;
-        resolve();
-      };
-    });
   }
 }
 
-/**
- * Heartbeat, complete and fail all answer a lost or mismatched lease with
- * 409 `LEASE_EXPIRED` (a mismatch uses that same code). A gRPC unary call
- * reports that same loss as `FAILED_PRECONDITION` with the lease message;
- * the gRPC client maps it onto this error, so the handler stops and this
- * execution does not ack. Anything else — a dropped connection, a 5xx, a
- * plain 409 — may still succeed on the next beat, so it must not abort the
- * handler.
- */
-function isLeaseExpired(error: unknown): boolean {
+/** Fill in the defaults and refuse what cannot work. */
+function resolveWorkerOptions(
+  options: SpooledWorkerOptions,
+): ResolvedWorkerOptions {
+  const resolved = {
+    ...DEFAULT_OPTIONS,
+    hostname: osHostname(),
+    workerType: "nodejs",
+    version: SDK_VERSION,
+    metadata: {},
+    ...definedOptions(options),
+  } as ResolvedWorkerOptions;
+
+  const check = (
+    name: keyof typeof DEFAULT_OPTIONS,
+    rule: string,
+    isValid: (value: number) => boolean,
+  ): number => {
+    const value = Number(resolved[name]);
+    if (!isValid(value)) {
+      throw new Error(`${name} must be ${rule}, got ${String(resolved[name])}`);
+    }
+    return value;
+  };
+  const wholeFrom = (min: number, max: number) => (value: number) =>
+    Number.isInteger(value) && value >= min && value <= max;
+
+  return {
+    ...resolved,
+    // What the API accepts.
+    concurrency: check(
+      "concurrency",
+      "a whole number from 1 to 100",
+      wholeFrom(1, 100),
+    ),
+    leaseDuration: check(
+      "leaseDuration",
+      "a whole number of seconds from 5 to 3600",
+      wholeFrom(5, 3600),
+    ),
+    pollInterval: check("pollInterval", "0 or more", (value) => value >= 0),
+    shutdownTimeout: check(
+      "shutdownTimeout",
+      "a number of milliseconds",
+      (value) => !Number.isNaN(value),
+    ),
+    heartbeatFraction: Math.min(
+      check("heartbeatFraction", "above 0", (value) => value > 0),
+      0.9,
+    ),
+  };
+}
+
+/** Resolves when `work` has settled, or at `deadline` (on the clock of `now()`). */
+async function settledBy(
+  deadline: number,
+  work: Promise<unknown> | null,
+): Promise<void> {
+  if (!work) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeUp = new Promise<void>((resolve) => {
+    const left = Math.max(0, deadline - now());
+    timer = setTimeout(resolve, Math.min(left, MAX_TIMER_MS));
+  });
+  // The timer is always cleared, so a clean stop leaves nothing that keeps the
+  // process alive.
+  await Promise.race([work.catch(() => {}), timeUp]);
+  clearTimeout(timer);
+}
+
+/** The server read the result and will not take it, now or later. */
+function isRefusedResult(error: Error): boolean {
+  return isVerdict(error) && [400, 413, 422, 500].includes(error.statusCode);
+}
+
+/** Why a value has no JSON form, or `undefined` when it has one. */
+function encodingProblem(value: unknown): string | undefined {
+  try {
+    JSON.stringify(value);
+    return undefined;
+  } catch (error) {
+    return describeThrown(error);
+  }
+}
+
+function toError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(describeThrown(value));
+}
+
+/** The `Retry-After` of an error in milliseconds, 0 when it has none. */
+function retryAfterMs(error: unknown): number {
+  const seconds =
+    error instanceof RateLimitError
+      ? error.rateLimitInfo.retryAfter
+      : error instanceof ServerError
+        ? error.retryAfter
+        : undefined;
+  return (seconds ?? 0) * 1000;
+}
+
+/** How long to wait before a heartbeat or an ack is sent again. */
+function ackPause(error: unknown, attempt: number): number {
   return (
-    error instanceof SpooledError &&
-    error.statusCode === 409 &&
-    error.code.toUpperCase() === "LEASE_EXPIRED"
+    retryAfterMs(error) ||
+    calculateDelay(attempt, {
+      ...DEFAULT_CONFIG.retry,
+      maxDelay: MAX_ACK_PAUSE_MS,
+    })
   );
 }

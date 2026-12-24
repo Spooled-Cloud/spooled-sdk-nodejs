@@ -204,7 +204,7 @@ export interface CompleteJobParams {
 export interface FailJobParams {
   /** Worker ID that owns the job */
   workerId: string;
-  /** Error message (1-2048 chars) */
+  /** Error message. Empty text becomes "Job failed", text over 4096 bytes is cut. */
   error: string;
   /**
    * Lease fencing token from the claimed job (`ClaimedJob.leaseId`). The API
@@ -213,7 +213,7 @@ export interface FailJobParams {
   leaseId?: string;
 }
 
-/** Parameters for job heartbeat */
+/** Parameters for job heartbeat that name the length of the lease */
 export interface HeartbeatJobParams {
   /** Worker ID that owns the job */
   workerId: string;
@@ -224,6 +224,18 @@ export interface HeartbeatJobParams {
    * requires it: without it the call is a 422 `ValidationError`.
    */
   leaseId?: string;
+}
+
+/** What `jobs.heartbeat()` takes */
+export interface JobHeartbeatParams extends Omit<
+  HeartbeatJobParams,
+  "leaseDurationSecs"
+> {
+  /**
+   * New length of the lease in seconds from now (5-3600). Left out, the job
+   * keeps the length it was claimed with.
+   */
+  leaseDurationSecs?: number;
 }
 
 /** Response for priority boost */
@@ -334,6 +346,8 @@ export interface PurgeDlqParams {
   queueName?: string;
   /** Only purge jobs older than this date */
   olderThan?: Date | string;
+  /** Purge at most this many jobs (1-10000, default 10000) */
+  limit?: number;
   /** Must be true to confirm purge */
   confirm: boolean;
 }

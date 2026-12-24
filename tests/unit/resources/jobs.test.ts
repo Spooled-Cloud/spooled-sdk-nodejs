@@ -69,7 +69,7 @@ describe("JobsResource", () => {
       expect(receivedBody.tags).toEqual({ env: "test" });
     });
 
-    it("sends completionWebhookSecret as completion_webhook_secret (SDKNP-25)", async () => {
+    it("sends completionWebhookSecret as completion_webhook_secret", async () => {
       let receivedBody: any;
       server.use(
         http.post(

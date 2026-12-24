@@ -10,7 +10,7 @@
  *
  * Prerequisites:
  *   1. Start your Cloudflare tunnel first:
- *      cloudflared tunnel --url http://localhost:3000
+ *      cloudflared tunnel --url http://localhost:3001
  *
  *   2. Have your API key ready (sp_live_... or sp_test_...; legacy sk_ keys work too)
  */
@@ -148,7 +148,7 @@ async function promptConfiguration(): Promise<{
       },
     },
     {
-      type: "list",
+      type: "select",
       name: "baseUrl",
       message: "API Base URL:",
       choices: [
@@ -547,17 +547,16 @@ async function processJobs(ctx: VerificationContext): Promise<void> {
       const job = await ctx.client.jobs.get(ctx.jobId);
       log.info(`Job status: ${job.status}`);
 
-      if (job.status === "completed") {
-        log.success("Job status verified as completed");
-      } else {
-        log.warn(`Unexpected job status: ${job.status}`);
+      if (job.status !== "completed") {
+        throw new Error(`the job is ${job.status}, not completed`);
       }
+      log.success("Job status verified as completed");
 
       if (job.result) {
         log.info(`Job result: ${JSON.stringify(job.result)}`);
       }
     } catch (error) {
-      log.warn("Could not fetch job status");
+      throw new Error(`Could not verify the job status: ${error}`);
     }
   }
 
@@ -570,7 +569,7 @@ async function processJobs(ctx: VerificationContext): Promise<void> {
         (w.event === "job.completed" || w.event === "job_completed") &&
         w.data?.job_id === ctx.jobId,
     );
-  }, 15000);
+  }, 30000);
 
   if (webhookReceived) {
     log.success("Webhook received for job completion");
@@ -586,8 +585,7 @@ async function processJobs(ctx: VerificationContext): Promise<void> {
       log.info(`Webhook job_id: ${completedWebhook.data?.job_id}`);
     }
   } else {
-    log.warn("No webhook received for job completion within 15 seconds");
-    log.info("This may be expected if webhook delivery is delayed or filtered");
+    log.error("No webhook received for job completion within 30 seconds");
 
     if (ctx.receivedWebhooks.length > 0) {
       log.info(`Received ${ctx.receivedWebhooks.length} webhook(s) total:`);
@@ -595,6 +593,7 @@ async function processJobs(ctx: VerificationContext): Promise<void> {
         log.info(`  - ${w.event}: ${JSON.stringify(w.data)}`);
       });
     }
+    throw new Error("The webhook for the completed job did not arrive");
   }
 }
 
@@ -631,10 +630,12 @@ async function cleanup(ctx: VerificationContext): Promise<void> {
   if (ctx.queueName && ctx.client) {
     log.step("Phase 5", "Cleaning up queue...");
     try {
-      await ctx.client.queues.delete(ctx.queueName);
+      // With its finished job: a queue without a stored config cannot be
+      // deleted otherwise, and would count against the plan's limit.
+      await ctx.client.queues.delete(ctx.queueName, { deleteJobs: true });
       log.success("Queue deleted");
     } catch (error) {
-      log.info("Queue cleanup skipped (may be auto-cleaned)");
+      log.warn(`Error deleting queue ${ctx.queueName}: ${error}`);
     }
   }
 

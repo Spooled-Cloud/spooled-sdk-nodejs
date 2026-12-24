@@ -4,6 +4,8 @@
  * Types for authentication operations.
  */
 
+import type { PlanTier } from "./common.js";
+
 /** Login request parameters */
 export interface LoginParams {
   /** API key to exchange for JWT tokens */
@@ -31,9 +33,20 @@ export interface RefreshTokenResponse {
   expiresIn: number;
 }
 
+/** Organization of the current session */
+export interface CurrentUserOrganization {
+  id: string;
+  name: string;
+  slug: string;
+  planTier: PlanTier;
+  billingEmail?: string | null;
+}
+
 /** Current user info response */
 export interface CurrentUserResponse {
   organizationId: string;
+  /** Name, plan and billing address of the organization */
+  organization?: CurrentUserOrganization | null;
   apiKeyId: string;
   queues: string[];
   issuedAt: string;
@@ -63,10 +76,76 @@ export interface ValidateTokenResponse {
   claims?: TokenClaims;
 }
 
+/** Options for `auth.startEmailLogin()` */
+export interface StartEmailLoginOptions {
+  /**
+   * Token of a solved Cloudflare Turnstile challenge. A server that is set up
+   * for Turnstile answers 400 without one.
+   */
+  turnstileToken?: string;
+}
+
 /** POST /auth/email/start — backend sends message + email_sent_to, not success */
 export interface StartEmailLoginResponse {
   message: string;
   emailSentTo: string;
+}
+
+/** `auth.verifyEmail()` for an address that has an account */
+export interface VerifyEmailLoginResult {
+  type: "login";
+  accessToken: string;
+  refreshToken: string;
+  tokenType: string;
+  expiresIn: number;
+  refreshExpiresIn: number;
+}
+
+/** `auth.verifyEmail()` for an address without an account */
+export interface VerifyEmailSignupResult {
+  type: "signup";
+  /** For `auth.completeSignup()` */
+  signupToken: string;
+  email: string;
+  /** Seconds until `signupToken` runs out */
+  expiresIn: number;
+  /**
+   * An organization uses this address as a billing address that was never
+   * confirmed. Its owner signs in with an API key and confirms the address
+   * instead of making a second organization.
+   */
+  unverifiedOrgExists: boolean;
+}
+
+/** POST /auth/email/verify: a login, or the way to a signup */
+export type VerifyEmailResponse =
+  | VerifyEmailLoginResult
+  | VerifyEmailSignupResult;
+
+/** Parameters for `auth.completeSignup()` */
+export interface CompleteSignupParams {
+  /** From `auth.verifyEmail()` */
+  signupToken: string;
+  /** Organization name (3-100 chars) */
+  name: string;
+  /** Organization slug (3-50 chars) */
+  slug: string;
+}
+
+/** POST /auth/signup/complete */
+export interface CompleteSignupResponse {
+  organization: {
+    id: string;
+    name: string;
+    slug: string;
+    billingEmail: string;
+  };
+  /** The raw API key - only shown once! */
+  apiKey: string;
+  accessToken: string;
+  refreshToken: string;
+  tokenType: string;
+  expiresIn: number;
 }
 
 /**

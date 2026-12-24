@@ -65,13 +65,17 @@ the browser and authenticates by header.
 
 ## Auth
 
-| Method | Path                    | Description                     |
-| ------ | ----------------------- | ------------------------------- |
-| POST   | `/api/v1/auth/login`    | Exchange API key for JWT tokens |
-| POST   | `/api/v1/auth/refresh`  | Refresh access token            |
-| POST   | `/api/v1/auth/logout`   | Invalidate token (protected)    |
-| GET    | `/api/v1/auth/me`       | Get current user info           |
-| POST   | `/api/v1/auth/validate` | Validate a token                |
+| Method | Path                           | Description                                |
+| ------ | ------------------------------ | ------------------------------------------ |
+| POST   | `/api/v1/auth/login`           | Exchange API key for JWT tokens            |
+| POST   | `/api/v1/auth/refresh`         | Refresh access token                       |
+| POST   | `/api/v1/auth/logout`          | Invalidate token (protected)               |
+| GET    | `/api/v1/auth/me`              | Get current user info                      |
+| POST   | `/api/v1/auth/validate`        | Validate a token                           |
+| POST   | `/api/v1/auth/email/start`     | Send a login code by email                 |
+| POST   | `/api/v1/auth/email/verify`    | Check the code: login or signup token      |
+| POST   | `/api/v1/auth/signup/complete` | Create an organization with a signup token |
+| GET    | `/api/v1/auth/check-email`     | Whether email signup is open               |
 
 ### POST /api/v1/auth/login
 
@@ -342,7 +346,7 @@ type CompleteJobRequest = {
 type FailJobRequest = {
   worker_id: string;
   lease_id: string; // required (422 without it); stale token => 409 LEASE_EXPIRED
-  error: string; // 1-2048 chars
+  error: string; // any text; the API stores up to 4096 bytes
 };
 ```
 
@@ -687,15 +691,16 @@ interface CreateWorkflowResponse {
 
 ## Outgoing Webhooks
 
-| Method | Path                                        | Description      |
-| ------ | ------------------------------------------- | ---------------- |
-| GET    | `/api/v1/outgoing-webhooks`                 | List webhooks    |
-| POST   | `/api/v1/outgoing-webhooks`                 | Create webhook   |
-| GET    | `/api/v1/outgoing-webhooks/{id}`            | Get webhook      |
-| PUT    | `/api/v1/outgoing-webhooks/{id}`            | Update webhook   |
-| DELETE | `/api/v1/outgoing-webhooks/{id}`            | Delete webhook   |
-| POST   | `/api/v1/outgoing-webhooks/{id}/test`       | Test webhook     |
-| GET    | `/api/v1/outgoing-webhooks/{id}/deliveries` | Delivery history |
+| Method | Path                                                 | Description           |
+| ------ | ---------------------------------------------------- | --------------------- |
+| GET    | `/api/v1/outgoing-webhooks`                          | List webhooks         |
+| POST   | `/api/v1/outgoing-webhooks`                          | Create webhook        |
+| GET    | `/api/v1/outgoing-webhooks/{id}`                     | Get webhook           |
+| PUT    | `/api/v1/outgoing-webhooks/{id}`                     | Update webhook        |
+| DELETE | `/api/v1/outgoing-webhooks/{id}`                     | Delete webhook        |
+| POST   | `/api/v1/outgoing-webhooks/{id}/test`                | Test webhook          |
+| GET    | `/api/v1/outgoing-webhooks/{id}/deliveries`          | Delivery history      |
+| POST   | `/api/v1/outgoing-webhooks/{id}/retry/{delivery_id}` | Send a delivery again |
 
 ### Delivery Failures
 
@@ -826,10 +831,11 @@ Copy anything you need to keep into your own store.
 
 ## Billing
 
-|| Method | Path | Description |
-||--------|------|-------------|
-|| GET | `/api/v1/billing/status` | Get billing status for current organization |
-|| POST | `/api/v1/billing/portal` | Create Stripe billing portal session |
+| Method | Path                       | Description                                 |
+| ------ | -------------------------- | ------------------------------------------- |
+| GET    | `/api/v1/billing/status`   | Get billing status for current organization |
+| POST   | `/api/v1/billing/checkout` | Create Stripe Checkout session for a plan   |
+| POST   | `/api/v1/billing/portal`   | Create Stripe billing portal session        |
 
 ### GET /api/v1/billing/status
 
@@ -921,15 +927,19 @@ request, so it can lag actual use by up to 5 minutes. It answers "was this key u
 
 ## Organizations
 
-| Method | Path                                 | Description                  |
-| ------ | ------------------------------------ | ---------------------------- |
-| POST   | `/api/v1/organizations`              | Create organization (public) |
-| GET    | `/api/v1/organizations`              | List organizations           |
-| GET    | `/api/v1/organizations/{id}`         | Get organization             |
-| PUT    | `/api/v1/organizations/{id}`         | Update organization          |
-| DELETE | `/api/v1/organizations/{id}`         | Delete organization          |
-| GET    | `/api/v1/organizations/usage`        | Get usage & limits           |
-| GET    | `/api/v1/organizations/{id}/members` | Get members                  |
+| Method | Path                                               | Description                        |
+| ------ | -------------------------------------------------- | ---------------------------------- |
+| POST   | `/api/v1/organizations`                            | Create organization (public)       |
+| GET    | `/api/v1/organizations`                            | List organizations                 |
+| GET    | `/api/v1/organizations/{id}`                       | Get organization                   |
+| PUT    | `/api/v1/organizations/{id}`                       | Update organization                |
+| DELETE | `/api/v1/organizations/{id}`                       | Delete organization                |
+| GET    | `/api/v1/organizations/usage`                      | Get usage & limits                 |
+| GET    | `/api/v1/organizations/{id}/members`               | Get members                        |
+| GET    | `/api/v1/organizations/check-slug`                 | Whether a slug is free (public)    |
+| POST   | `/api/v1/organizations/generate-slug`              | Make a slug from a name (public)   |
+| POST   | `/api/v1/organizations/billing-email/verification` | Send a code to the billing address |
+| POST   | `/api/v1/organizations/billing-email/verify`       | Confirm the billing address        |
 
 ### Organization Models
 
@@ -1148,7 +1158,10 @@ Use these endpoints to manage it:
 const response = await fetch("/api/v1/organizations/webhook-token", {
   headers: { Authorization: `Bearer ${apiKey}` },
 });
-const { webhook_token, webhook_url } = await response.json();
+const { webhook_token, webhook_url } = (await response.json()) as {
+  webhook_token: string;
+  webhook_url: string;
+};
 
 // Regenerate the token
 await fetch("/api/v1/organizations/webhook-token/regenerate", {
@@ -1247,6 +1260,13 @@ type ServerEvent = {
 };
 ```
 
+A socket without a subscription receives every event the key may see. `Subscribe` commands add up (each
+one is `queue` AND `job_id`), the server sends no acknowledgement, and an `Unsubscribe` removes every
+subscription that has the fields it names. The SDK applies the subscriptions on its side too. The
+server answers `Ping` with a `Ping` event and sends one by itself every 30 seconds.
+
+What each event carries and when it is sent: [Realtime Events](realtime.md).
+
 ### Event Type Mapping
 
 | Server enum variant | SDK event name        |
@@ -1316,24 +1336,3 @@ do not count toward the circuit breaker.
 A 429 with code `QUOTA_EXCEEDED` is a plan limit, not rate limiting:
 `RateLimitError.isQuota` is `true`, and the SDK neither retries it nor counts it
 toward the circuit breaker.
-
----
-
-## Notes on OpenAPI Drift
-
-The following endpoints exist in backend routes but are missing from `docs/openapi.yaml`:
-
-1. **Worker processing endpoints:**
-   - `POST /api/v1/jobs/claim`
-   - `POST /api/v1/jobs/{id}/complete`
-   - `POST /api/v1/jobs/{id}/fail`
-   - `POST /api/v1/jobs/{id}/heartbeat`
-
-2. **Queue delete:**
-   - `DELETE /api/v1/queues/{name}`
-
-3. **Billing endpoints:**
-   - `GET /api/v1/billing/status`
-   - `POST /api/v1/billing/portal`
-
-These are implemented in the SDK based on backend behavior.

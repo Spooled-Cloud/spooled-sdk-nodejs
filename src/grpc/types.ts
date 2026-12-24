@@ -67,9 +67,10 @@ export function timestampToDate(
 export function dateToTimestamp(date: Date | string): GrpcTimestamp {
   const d = typeof date === "string" ? new Date(date) : date;
   const ms = d.getTime();
+  const seconds = Math.floor(ms / 1000);
   return {
-    seconds: Math.floor(ms / 1000).toString(),
-    nanos: (ms % 1000) * 1_000_000,
+    seconds: seconds.toString(),
+    nanos: (ms - seconds * 1000) * 1_000_000,
   };
 }
 
@@ -123,12 +124,17 @@ export interface GrpcJob {
 /** Enqueue request */
 export interface GrpcEnqueueRequest {
   queueName: string;
-  /** Payload as object (will be converted to google.protobuf.Struct) */
+  /**
+   * Payload as object (will be converted to google.protobuf.Struct). Values are
+   * written as in JSON, the same as over REST: a Date as its ISO string, an
+   * object with `toJSON()` as what that returns.
+   */
   payload?: Record<string, unknown>;
   priority?: number;
   maxRetries?: number;
   timeoutSeconds?: number;
-  scheduledAt?: GrpcTimestamp | string;
+  /** When to run the job: a Date, an ISO 8601 string or a timestamp */
+  scheduledAt?: GrpcTimestamp | Date | string;
   idempotencyKey?: string;
   tags?: Record<string, string>;
 }
@@ -202,12 +208,25 @@ export interface GrpcFailResponse {
 export interface GrpcRenewLeaseRequest {
   jobId: string;
   workerId: string;
+  /** New length of the lease in seconds from now (5-3600) */
   extensionSecs: number;
   /**
    * Lease fencing token from the dequeued job (proto `lease_id`). Required: the
    * server rejects a renewal without it with INVALID_ARGUMENT.
    */
   leaseId: string;
+}
+
+/** What `queue.renewLease()` takes */
+export interface GrpcLeaseRenewal extends Omit<
+  GrpcRenewLeaseRequest,
+  "extensionSecs"
+> {
+  /**
+   * New length of the lease in seconds from now (5-3600). Left out, the job
+   * keeps the length of its current lease (older servers make it 300 seconds).
+   */
+  extensionSecs?: number;
 }
 
 /** Renew lease response */
@@ -355,7 +374,11 @@ export interface GrpcClientOptions {
   credentials?: grpc.ChannelCredentials;
   /** Channel options */
   channelOptions?: grpc.ChannelOptions;
-  /** Deadline for unary gRPC calls in milliseconds. Streams are not bounded unless explicitly configured. */
+  /**
+   * Deadline for unary gRPC calls in milliseconds (default: none, a call then
+   * waits as long as the connection is up; `SpooledClient` passes its own
+   * `timeout`). Streams are not bounded.
+   */
   timeout?: number;
 }
 

@@ -5,6 +5,7 @@
  */
 
 import type { HttpClient } from "../utils/http.js";
+import { idSegment } from "../utils/path.js";
 import { UnsupportedOperationError } from "../errors.js";
 import type {
   Organization,
@@ -14,6 +15,7 @@ import type {
   UpdateOrganizationParams,
   OrganizationUsage,
   OrganizationMember,
+  BillingEmailVerification,
   CheckSlugResponse,
   WebhookTokenResponse,
 } from "../types/organizations.js";
@@ -41,7 +43,9 @@ export class OrganizationsResource {
    * Get an organization by ID
    */
   async get(id: string): Promise<Organization> {
-    return this.http.get<Organization>(`/organizations/${id}`);
+    return this.http.get<Organization>(
+      `/organizations/${idSegment(id, "organization id")}`,
+    );
   }
 
   /**
@@ -51,14 +55,19 @@ export class OrganizationsResource {
     id: string,
     params: UpdateOrganizationParams,
   ): Promise<Organization> {
-    return this.http.put<Organization>(`/organizations/${id}`, params);
+    return this.http.put<Organization>(
+      `/organizations/${idSegment(id, "organization id")}`,
+      params,
+    );
   }
 
   /**
    * Delete an organization
    */
   async delete(id: string): Promise<void> {
-    await this.http.delete(`/organizations/${id}`);
+    await this.http.delete(
+      `/organizations/${idSegment(id, "organization id")}`,
+    );
   }
 
   /**
@@ -72,7 +81,9 @@ export class OrganizationsResource {
    * Get organization members
    */
   async getMembers(id: string): Promise<OrganizationMember[]> {
-    return this.http.get<OrganizationMember[]>(`/organizations/${id}/members`);
+    return this.http.get<OrganizationMember[]>(
+      `/organizations/${idSegment(id, "organization id")}/members`,
+    );
   }
 
   /**
@@ -94,10 +105,34 @@ export class OrganizationsResource {
   }
 
   /**
+   * Send a 6-digit code to the billing address of the organization, to confirm
+   * it with {@link OrganizationsResource.verifyBillingEmail}. A confirmed
+   * address can sign in by email.
+   */
+  async startBillingEmailVerification(): Promise<BillingEmailVerification> {
+    return this.http.post<BillingEmailVerification>(
+      "/organizations/billing-email/verification",
+    );
+  }
+
+  /**
+   * Confirm the billing address with the code that was sent to it
+   */
+  async verifyBillingEmail(code: string): Promise<BillingEmailVerification> {
+    return this.http.post<BillingEmailVerification>(
+      "/organizations/billing-email/verify",
+      { code },
+    );
+  }
+
+  /**
    * Get the webhook token for the current organization.
    *
-   * This token is used to verify incoming webhook payloads from Spooled.
-   * Use this token to validate webhook signatures.
+   * Calls that come in to Spooled (`POST /webhooks/{org_id}/custom`, or
+   * `client.ingest.custom()`) prove themselves with this token in the
+   * `X-Webhook-Token` header. It has nothing to do with the signature of the
+   * webhooks Spooled sends to you: those are signed with the `secret` of the
+   * webhook, see `verifyWebhookSignature()`.
    *
    * @example
    * ```typescript
@@ -112,8 +147,8 @@ export class OrganizationsResource {
   /**
    * Regenerate the webhook token for the current organization.
    *
-   * This invalidates the old token immediately. All webhook signature
-   * verification using the old token will fail after regeneration.
+   * The old token stops working at once: every caller of
+   * `POST /webhooks/{org_id}/custom` needs the new one.
    *
    * @example
    * ```typescript

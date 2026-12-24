@@ -9,13 +9,18 @@ export { WebSocketRealtimeClient } from "./websocket.js";
 export { SseRealtimeClient } from "./sse.js";
 
 import { WebSocketRealtimeClient } from "./websocket.js";
-import { SseRealtimeClient } from "./sse.js";
+import { SseSubscriptions } from "./sse-subscriptions.js";
+import type {
+  EventHandler,
+  GenericEventHandler,
+  ListenableEventType,
+  StateChangeHandler,
+} from "./hub.js";
 import type {
   RealtimeConnectionOptions,
-  RealtimeEvent,
-  RealtimeEventType,
   SubscriptionFilter,
   ConnectionState,
+  WebSocketConstructor,
 } from "./types.js";
 
 /** Options for creating a SpooledRealtime instance */
@@ -23,14 +28,32 @@ export interface SpooledRealtimeOptions {
   /**
    * Connection type: 'websocket' or 'sse' (default: 'websocket').
    *
-   * Default is WebSocket because it’s typically the lowest server load:
-   * - WebSocket uses push/pubsub in the backend
-   * - SSE job/queue endpoints poll the database periodically
+   * A WebSocket carries any number of subscriptions on one connection. With
+   * 'sse' every subscription is an event stream of its own; a `{ jobId }`
+   * subscription starts with the current status of the job and ends when the
+   * job is finished.
    */
   type?: "websocket" | "sse";
   /** Auto-reconnect on disconnect (default: true) */
   autoReconnect?: boolean;
-  /** Maximum reconnect attempts (default: 10) */
+  /**
+   * Go on trying in the background when the first `connect()` fails, until
+   * `disconnect()` (default: false, it rejects and nothing goes on). The promise
+   * tells how the first attempt ended either way.
+   */
+  retryInitialConnect?: boolean;
+  /**
+   * The WebSocket class to use (default: that of the runtime, or the `ws` package
+   * where there is none, as in Node.js 18 and 20). Pass `WebSocket` of the `ws`
+   * package to learn why a connection was refused and to let a process end at
+   * once after `disconnect()` on a dead connection. It does not go through a
+   * proxy or use certificates that your program set for `fetch`.
+   */
+  WebSocket?: WebSocketConstructor;
+  /**
+   * Failed reconnect attempts in a row before the client gives up (default: no
+   * limit, it tries until `disconnect()`)
+   */
   maxReconnectAttempts?: number;
   /** Initial reconnect delay in ms (default: 1000) */
   reconnectDelay?: number;
@@ -39,21 +62,7 @@ export interface SpooledRealtimeOptions {
 }
 
 /** Full options including internal fields */
-interface FullRealtimeOptions extends SpooledRealtimeOptions {
-  baseUrl: string;
-  wsUrl: string;
-  token: string;
-  /** Async provider that supplies a valid JWT for each (re)connect */
-  tokenProvider?: (forceRefresh?: boolean) => Promise<string>;
-  debug?: (message: string, meta?: unknown) => void;
-}
-
-/** Event handler type - simplified for internal use */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type EventHandler = (data: any) => void;
-
-/** Generic event handler */
-type GenericEventHandler = (event: RealtimeEvent) => void;
+type FullRealtimeOptions = SpooledRealtimeOptions & RealtimeConnectionOptions;
 
 /**
  * Unified Realtime Client
@@ -61,52 +70,53 @@ type GenericEventHandler = (event: RealtimeEvent) => void;
  * Wraps WebSocket and SSE clients with a common interface.
  */
 export class SpooledRealtime {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private readonly client: any;
+  private readonly client: WebSocketRealtimeClient | SseSubscriptions;
 
-  constructor(options: FullRealtimeOptions) {
-    const connectionOptions: RealtimeConnectionOptions = {
-      baseUrl: options.baseUrl,
-      wsUrl: options.wsUrl,
-      token: options.token,
-      tokenProvider: options.tokenProvider,
-      autoReconnect: options.autoReconnect,
-      maxReconnectAttempts: options.maxReconnectAttempts,
-      reconnectDelay: options.reconnectDelay,
-      maxReconnectDelay: options.maxReconnectDelay,
-      debug: options.debug,
-    };
-
-    if (options.type === "sse") {
-      this.client = new SseRealtimeClient(connectionOptions);
-    } else {
-      this.client = new WebSocketRealtimeClient(connectionOptions);
-    }
+  constructor({ type, ...options }: FullRealtimeOptions) {
+    this.client =
+      type === "sse"
+        ? new SseSubscriptions(options)
+        : new WebSocketRealtimeClient(options);
   }
 
   /**
-   * Get current connection state
+   * Get current connection state. "disconnected" means that nothing is going
+   * on: no connection, and no attempt to make one.
    */
   getState(): ConnectionState {
     return this.client.getState();
   }
 
   /**
-   * Connect to the realtime server
+   * Connect to the realtime server, and stay connected until `disconnect()`.
+   *
+   * When the first attempt fails, the promise rejects and nothing goes on in the
+   * background, unless `retryInitialConnect` is set. Once connected, the client
+   * reconnects after every drop; calling `connect()` while it waits for the next
+   * attempt tries at once.
    */
-  async connect(): Promise<void> {
+  connect(): Promise<void> {
     return this.client.connect();
   }
 
   /**
-   * Disconnect from the realtime server
+   * Disconnect from the realtime server. No event is delivered afterwards, and
+   * the subscriptions are forgotten. A `connect()` that is still waiting resolves
+   * without a connection; what is subscribed to after that waits for the next
+   * `connect()`.
    */
   disconnect(): void {
     this.client.disconnect();
   }
 
   /**
-   * Subscribe to events matching a filter
+   * Subscribe to events matching a filter. Several subscriptions add up: an
+   * event is delivered when it matches one of them. Without any subscription
+   * all events of the organization are delivered.
+   *
+   * With `type: "sse"` this opens the event stream and rejects like
+   * `connect()`; an event that two subscriptions ask for (a job and its queue)
+   * arrives from both streams.
    *
    * @example
    * ```typescript
@@ -117,23 +127,16 @@ export class SpooledRealtime {
    * await realtime.subscribe({ jobId: 'job-123' });
    * ```
    */
-  async subscribe(filter: SubscriptionFilter): Promise<void> {
-    // SSE subscriptions are effectively endpoint-based; change requires reconnect.
-    if (typeof this.client.subscribe === "function") {
-      return this.client.subscribe(filter);
-    }
-    return this.client.reconnect(filter);
+  subscribe(filter: SubscriptionFilter): Promise<void> {
+    return this.client.subscribe(filter);
   }
 
   /**
-   * Unsubscribe from events matching a filter
+   * Unsubscribe from events matching a filter that was given to `subscribe()`.
+   * After the last one no event is delivered until the next subscribe.
    */
-  async unsubscribe(filter: SubscriptionFilter): Promise<void> {
-    if (typeof this.client.unsubscribe === "function") {
-      return this.client.unsubscribe(filter);
-    }
-    // For SSE, unsubscribing means disconnecting if the filter matches current connection.
-    this.client.disconnect();
+  unsubscribe(filter: SubscriptionFilter): Promise<void> {
+    return this.client.unsubscribe(filter);
   }
 
   /**
@@ -150,19 +153,25 @@ export class SpooledRealtime {
    * });
    * ```
    */
-  on<T extends RealtimeEventType>(type: T, handler: EventHandler): () => void {
+  on<T extends ListenableEventType>(
+    type: T,
+    handler: EventHandler,
+  ): () => void {
     return this.client.on(type, handler);
   }
 
   /**
    * Remove an event listener
    */
-  off<T extends RealtimeEventType>(type: T, handler: EventHandler): void {
+  off<T extends ListenableEventType>(type: T, handler: EventHandler): void {
     this.client.off(type, handler);
   }
 
   /**
    * Add a listener for all events
+   *
+   * The events about the service (`ping`, `error`, `system.health`) arrive here
+   * too, see {@link RealtimeServiceEvent}.
    *
    * @example
    * ```typescript
@@ -176,16 +185,26 @@ export class SpooledRealtime {
   }
 
   /**
-   * Add a listener for connection state changes
+   * Add a listener for connection state changes. With `reconnecting`, and with a
+   * `disconnected` you did not ask for, it also gets the error that led there.
    *
    * @example
    * ```typescript
-   * realtime.onStateChange((state) => {
-   *   console.log('Connection state:', state);
+   * realtime.onStateChange((state, error) => {
+   *   console.log('Connection state:', state, error?.message ?? '');
    * });
    * ```
    */
-  onStateChange(handler: (state: ConnectionState) => void): () => void {
+  onStateChange(handler: StateChangeHandler): () => void {
     return this.client.onStateChange(handler);
+  }
+
+  /**
+   * Like {@link onStateChange}, for the client that made this connection.
+   *
+   * @internal
+   */
+  watchState(handler: StateChangeHandler): void {
+    this.client.watchState(handler);
   }
 }
