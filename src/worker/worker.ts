@@ -13,12 +13,15 @@ import {
   PayloadTooLargeError,
   RateLimitError,
   ServerError,
+  SpooledError,
   TimeoutError,
   isRetryableError,
 } from "../errors.js";
 import type { JsonValue } from "../types/common.js";
 import type { ClaimedJob } from "../types/jobs.js";
+import type { RegisterWorkerResponse } from "../types/workers.js";
 import {
+  INVALID_RESPONSE,
   cannotRelease,
   isAlreadyCompleted,
   isAlreadyFailed,
@@ -371,8 +374,8 @@ export class SpooledWorker {
     }
   }
 
-  private register(workerId: string) {
-    return this.client.workers.register(
+  private async register(workerId: string): Promise<RegisterWorkerResponse> {
+    const registration = await this.client.workers.register(
       {
         queueName: this.options.queueName,
         workerId,
@@ -386,6 +389,15 @@ export class SpooledWorker {
       // that stop() can end them.
       { signal: this.intake.signal, skipRetry: true },
     );
+    if (!registration?.id) {
+      // Without an id the worker would run and never claim a job.
+      throw new SpooledError(
+        "The server's answer to the registration names no worker. Is baseUrl right?",
+        200,
+        INVALID_RESPONSE,
+      );
+    }
+    return registration;
   }
 
   private registerWithRetry(persistent: boolean) {

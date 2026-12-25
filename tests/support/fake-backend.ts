@@ -148,7 +148,7 @@ export class FakeBackend {
           {
             status,
             headers: page
-              ? { "Content-Type": "text/html" }
+              ? { "Content-Type": "text/html", ...headers }
               : { "Content-Type": "application/json", ...headers },
           },
         );

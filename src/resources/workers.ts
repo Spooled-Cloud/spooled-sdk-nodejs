@@ -90,12 +90,16 @@ export class WorkersResource {
 
   /**
    * Deregister a worker
+   *
+   * It is sent even while the circuit breaker is open.
    */
   async deregister(id: string, options?: RequestOptions): Promise<void> {
     await this.http.post(
       `/workers/${idSegment(id, "worker id")}/deregister`,
       undefined,
-      options,
+      // A worker that is offline already stays so. One that stops right after an
+      // outage would keep its place in the plan's worker limit.
+      { ...options, idempotent: true, skipCircuitBreaker: true },
     );
   }
 }

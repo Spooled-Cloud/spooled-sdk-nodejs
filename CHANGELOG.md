@@ -7,7 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-12-25
+
+### Fixed
+
+- **A web page with status 200 is no longer taken for the API's answer.** While a maintenance page, a
+  login page or a parked domain answered, `jobs.create()` resolved without a job, `jobs.cancel()`
+  without a cancellation, and a worker reported a result as delivered that the server never got. Such
+  an answer is now a `SpooledError` with code `INVALID_RESPONSE`, which does not contain the page.
+  Broken JSON gives the same error instead of a `SyntaxError`. `complete`, `fail`, `release` and the
+  heartbeats are sent again; all other calls are sent once.
+- A worker that got such a page when it registered stayed `running` without an id and never claimed a
+  job. `start()` now tries again within the client's `retry` settings and then rejects.
+- A worker that stops shortly after an outage deregisters, although the circuit breaker is still open.
+  The server listed it as running until its heartbeats were missed, and until then it took a place in
+  the plan's worker limit. `workers.deregister()` is now also retried after a network error, a timeout
+  or a 5xx.
+- A `Retry-After` header that is a date, as some proxies send it, is honored. It was ignored, and the
+  next attempt came too early.
+
 ## [1.9.1] - 2026-12-24
+
 ### Fixed
 
 - A result that is too large for a proxy in front of the API (its own 413 page) now fails the job
@@ -19,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expected end as a failed connection.
 
 ## [1.9.0] - 2026-12-24
+
 ### Added
 
 - `jobs.release()` and `grpc.queue.release()` give a claimed job back without running it: it can be

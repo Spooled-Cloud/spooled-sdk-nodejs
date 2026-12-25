@@ -4,6 +4,7 @@
  */
 
 import { Buffer } from "node:buffer";
+import { inspect } from "node:util";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
@@ -20,6 +21,7 @@ import {
   CircuitBreakerOpenError,
   RateLimitError,
   ServerError,
+  SpooledError,
   ValidationError,
 } from "../../src/errors.js";
 
@@ -772,5 +774,110 @@ describe("CircuitBreakerOpenError is unaffected", () => {
     await expect(client.queues.list()).rejects.toBeInstanceOf(
       CircuitBreakerOpenError,
     );
+  });
+});
+
+describe("a success that is not the API's", () => {
+  const PAGE = "<html>Please sign in, Mallory</html>";
+  const page = (headers: Record<string, string> = {}) =>
+    new HttpResponse(PAGE, {
+      headers: { "Content-Type": "text/html; charset=utf-8", ...headers },
+    });
+  const brokenJson = () =>
+    new HttpResponse('{"id":"Mallory', {
+      headers: { "Content-Type": "application/json", "X-Api-Version": "1" },
+    });
+  const job = { queueName: "q", payload: {} };
+
+  // eslint-disable-next-line no-unused-vars
+  const calls: Array<[string, (c: SpooledClient) => Promise<unknown>]> = [
+    ["jobs.create", (c) => c.jobs.create(job)],
+    [
+      "jobs.create with a key",
+      (c) => c.jobs.create({ ...job, idempotencyKey: "k" }),
+    ],
+    ["jobs.cancel", (c) => c.jobs.cancel("j1")],
+    ["jobs.claim", (c) => c.jobs.claim({ queueName: "q", workerId: "w" })],
+    ["queues.list", (c) => c.queues.list()],
+  ];
+  const answers: Array<[string, () => HttpResponse<string>]> = [
+    ["a web page", page],
+    [
+      "the text of a proxy",
+      () =>
+        new HttpResponse("Back soon, Mallory", {
+          headers: { "Content-Type": "text/plain" },
+        }),
+    ],
+    ["broken JSON", brokenJson],
+  ];
+
+  for (const [what, answer] of answers) {
+    it.each(calls)(`${what} is an error of %s, sent once`, async (_n, call) => {
+      let requests = 0;
+      server.use(http.all(`${BASE}/*`, () => (requests++, answer())));
+      const error = (await call(makeClient()).catch(
+        (e: unknown) => e,
+      )) as SpooledError;
+      expect(error).toBeInstanceOf(SpooledError);
+      expect(error.code).toBe("INVALID_RESPONSE");
+      expect(error.statusCode).toBe(200);
+      expect(requests).toBe(1);
+      // What the page says stays out of logs.
+      expect(inspect(error, { depth: 5 })).not.toContain("Mallory");
+      expect(JSON.stringify(error)).not.toContain("Mallory");
+    });
+
+    it(`an ack answered by ${what} is sent again`, async () => {
+      let requests = 0;
+      server.use(
+        http.post(`${BASE}/jobs/j1/complete`, () =>
+          ++requests === 1
+            ? answer()
+            : HttpResponse.json(
+                { code: "CONFLICT", message: "Job is already completed" },
+                { status: 409 },
+              ),
+        ),
+      );
+      // The first one may have arrived, so the refusal is its proof.
+      await makeClient().jobs.complete("j1", { workerId: "w", leaseId: "l" });
+      expect(requests).toBe(2);
+    });
+  }
+
+  it("text of the API itself stays text", async () => {
+    server.use(
+      http.get("https://api.spooled.cloud/metrics", () =>
+        HttpResponse.text("jobs_total 1"),
+      ),
+      http.get(`${BASE}/queues`, () => page({ "X-Api-Version": "1" })),
+    );
+    const client = makeClient();
+    expect(await client.metrics.get()).toBe("jobs_total 1");
+    expect(await client.queues.list()).toBe(PAGE);
+  });
+});
+
+describe("workers.deregister", () => {
+  it("is sent while the circuit breaker is open", async () => {
+    let signOffs = 0;
+    server.use(
+      http.get(`${BASE}/queues`, () => new HttpResponse(null, { status: 503 })),
+      http.post(`${BASE}/workers/w1/deregister`, () => {
+        signOffs++;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    const client = makeClient({
+      retry: { maxRetries: 0 },
+      circuitBreaker: { failureThreshold: 1 },
+    });
+    await expect(client.queues.list()).rejects.toBeInstanceOf(ServerError);
+    await expect(client.queues.list()).rejects.toBeInstanceOf(
+      CircuitBreakerOpenError,
+    );
+    await client.workers.deregister("w1");
+    expect(signOffs).toBe(1);
   });
 });

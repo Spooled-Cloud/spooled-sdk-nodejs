@@ -179,6 +179,9 @@ Non-retryable errors:
 - 409 Conflict
 - Redirects (code `REDIRECT`): they are not followed, because the credentials would go along to the
   new address. The message names it; set `baseUrl` to the final address of the API.
+- A success that is a web page or broken JSON (code `INVALID_RESPONSE`): something in front of the API
+  answered, or the answer was cut short, so nothing is known about the request. `complete`, `fail`,
+  `release` and the heartbeats are retried all the same.
 - A payload that cannot be written as JSON (a `BigInt`, a cycle): the `TypeError` is thrown before a
   request is sent.
 

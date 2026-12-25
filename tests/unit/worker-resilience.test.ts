@@ -1250,3 +1250,73 @@ describe("events", () => {
     }
   });
 });
+
+describe("a success that is not the API's", () => {
+  const PAGE = [200, "<html>Back soon</html>"] as const;
+  const answers: Array<[string, () => unknown]> = [
+    ["a web page", () => [...PAGE]],
+    [
+      "broken JSON",
+      () => [200, '{"id":', { "Content-Type": "application/json" }],
+    ],
+    ["JSON without a worker", () => [200, { status: "maintenance" }]],
+  ];
+
+  it.each(answers)("%s does not register the worker", async (_n, answer) => {
+    backend.addJob();
+    let attempts = 0;
+    backend.hook = (path) =>
+      path === "/workers/register" && ++attempts < 3
+        ? (answer() as never)
+        : undefined;
+    const { worker, named } = makeWorker();
+    const started = worker.start();
+    await seconds(10);
+    await started;
+    expect(attempts).toBe(3);
+    expect(named("started")).toEqual([
+      { workerId: expect.any(String), queueName: "q" },
+    ]);
+    expect(named("job:completed")).toHaveLength(1);
+  });
+
+  it.each(answers)("start() rejects when %s stays", async (_n, answer) => {
+    backend.hook = (path) =>
+      path === "/workers/register" ? (answer() as never) : undefined;
+    const { worker, named } = makeWorker();
+    const started = worker.start().catch((e: unknown) => e);
+    await seconds(60);
+    expect(await started).toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(worker.getState()).toBe("error");
+    expect(named("started")).toEqual([]);
+    expect(named("error")).toHaveLength(1);
+  });
+
+  it.each(answers.slice(0, 2))("%s records no result", async (_n, answer) => {
+    const job = backend.addJob();
+    let attempts = 0;
+    backend.hook = (path) =>
+      path.endsWith("/complete") && ++attempts < 3
+        ? (answer() as never)
+        : undefined;
+    const { worker, runs, named } = makeWorker(() => ({ ok: true }));
+    await worker.start();
+    await seconds(20);
+    expect(attempts).toBe(3);
+    expect(job.status).toBe("completed");
+    expect(runs).toHaveLength(1);
+    expect(named("job:completed")).toHaveLength(1);
+  });
+
+  it("a page in reply to a claim is reported, and claiming goes on", async () => {
+    backend.addJob();
+    let claims = 0;
+    backend.hook = (path) =>
+      path === "/jobs/claim" && ++claims < 3 ? [...PAGE] : undefined;
+    const { worker, named } = makeWorker();
+    await worker.start();
+    await seconds(20);
+    expect(named("error")[0].error).toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(named("job:completed")).toHaveLength(1);
+  });
+});

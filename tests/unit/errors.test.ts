@@ -252,6 +252,19 @@ describe("Errors", () => {
       expect(info).toEqual({});
     });
 
+    it("should read a Retry-After that is a date", () => {
+      const after = (ms: number) =>
+        parseRateLimitHeaders(
+          new Headers({
+            "Retry-After": new Date(Date.now() + ms).toUTCString(),
+          }),
+        ).retryAfter;
+      // A date in the header has no milliseconds.
+      expect(after(90_000)).toBeGreaterThanOrEqual(88);
+      expect(after(90_000)).toBeLessThanOrEqual(90);
+      expect(after(-90_000)).toBe(0);
+    });
+
     it("should ignore invalid values", () => {
       const headers = new Headers({
         "Retry-After": "invalid",

@@ -29,8 +29,8 @@ import {
   convertResponse,
   convertQueryParams,
 } from "./casing.js";
-import { mayHaveArrived } from "./ack.js";
-import { isForeign, markForeign } from "./api-answer.js";
+import { INVALID_RESPONSE, isNoVerdict, mayHaveArrived } from "./ack.js";
+import { isApiAnswer, isForeign, markForeign } from "./api-answer.js";
 import { MAX_TIMER_MS, withRetry } from "./retry.js";
 import { CircuitBreaker, type CircuitBreakerCall } from "./circuit-breaker.js";
 import { parseApiJson } from "./json.js";
@@ -257,6 +257,22 @@ function redirectError(url: string, response: Response): SpooledError {
     "REDIRECT",
     target ? { location: target } : undefined,
   );
+}
+
+/**
+ * The error for a success that says nothing. The text of the answer stays out of
+ * it: it can be a page meant for somebody else.
+ */
+function invalidResponse(message: string, response: Response): SpooledError {
+  const error = new SpooledError(
+    message,
+    response.status,
+    INVALID_RESPONSE,
+    undefined,
+    response.headers.get("X-Request-Id") ?? undefined,
+  );
+  const isFromApi = isApiAnswer(response.headers.get("X-Api-Version"), null);
+  return isFromApi ? error : markForeign(error);
 }
 
 /**
@@ -496,7 +512,7 @@ export class HttpClient {
         return {
           status: response.status,
           headers: response.headers,
-          data: await this.readData<T>(response, deadline, options),
+          data: await this.readData<T>(url, response, deadline, options),
         };
       }
 
@@ -523,6 +539,7 @@ export class HttpClient {
 
   /** Parse the body of a successful response. */
   private async readData<T>(
+    url: string,
     response: Response,
     deadline: Deadline,
     options: HttpRequestOptions,
@@ -533,6 +550,19 @@ export class HttpClient {
     const text = await deadline.run(() => response.text());
     const contentType = response.headers.get("Content-Type") || "";
     if (!contentType.includes("application/json")) {
+      const isPage =
+        contentType.includes("text/html") ||
+        // The text of a proxy. The API answers in JSON, except for its metrics.
+        (contentType.startsWith("text/") &&
+          new URL(url).pathname.includes(`${API_BASE_PATH}/`));
+      if (isPage && !isApiAnswer(response.headers.get("X-Api-Version"), null)) {
+        // A login page or a parked domain. Taken for an answer, it would make a
+        // job look created or a result look recorded.
+        throw invalidResponse(
+          "The server answered with a web page instead of JSON. Is baseUrl right?",
+          response,
+        );
+      }
       // Non-JSON response (e.g. Prometheus metrics text)
       return text as unknown as T;
     }
@@ -540,7 +570,13 @@ export class HttpClient {
     // integer above 2^53 before a job handler can see it. Parse the text so
     // those integers stay exact inside payload/result (and the other
     // free-form fields) and arrive as decimal strings.
-    const rawData = parseApiJson(text) as T;
+    let rawData: T;
+    try {
+      rawData = parseApiJson(text) as T;
+    } catch {
+      // Without the cause: its message quotes the text.
+      throw invalidResponse("The server's answer is not valid JSON", response);
+    }
     return options.skipResponseConversion ? rawData : convertResponse(rawData);
   }
 
@@ -670,7 +706,7 @@ export class HttpClient {
       // A proxy that answers in place of the API is no verdict about the job.
       return {
         ...base,
-        retryOn: (error) => isRetryableError(error) || isForeign(error),
+        retryOn: (error) => isRetryableError(error) || isNoVerdict(error),
       };
     }
     if (

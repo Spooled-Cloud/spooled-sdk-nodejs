@@ -443,9 +443,13 @@ export function parseRateLimitHeaders(headers: Headers): RateLimitInfo {
 
   const retryAfter = headers.get("Retry-After");
   if (retryAfter) {
-    const seconds = parseInt(retryAfter, 10);
+    let seconds = parseInt(retryAfter, 10);
+    if (isNaN(seconds)) {
+      // The other form of the header: the date from which on to try again.
+      seconds = Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000);
+    }
     if (!isNaN(seconds)) {
-      info.retryAfter = seconds;
+      info.retryAfter = Math.max(0, seconds);
     }
   }
 

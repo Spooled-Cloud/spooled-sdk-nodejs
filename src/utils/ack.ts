@@ -15,6 +15,9 @@ import {
 } from "../errors.js";
 import { isForeign } from "./api-answer.js";
 
+/** Code of the error for a success that cannot be read, or is a web page. */
+export const INVALID_RESPONSE = "INVALID_RESPONSE";
+
 /** What the errors of Node.js say about a connection that was never made. */
 interface SystemError extends Error {
   code?: string;
@@ -39,21 +42,34 @@ function neverConnected(cause: unknown): boolean {
 
 /**
  * Whether the server may have carried out a request that ended like this: it was
- * sent, and no usable answer came back. After a 429 or a refused connection it
- * cannot have, so a refusal of the next attempt says nothing about this one.
+ * sent, and no usable answer came back. A success that cannot be read may have
+ * been cut short on the way. After a 429 or a refused connection it cannot have,
+ * so a refusal of the next attempt says nothing about this one.
  */
 export function mayHaveArrived(error: unknown): boolean {
   return (
     (error instanceof NetworkError && !neverConnected(error.cause)) ||
     error instanceof TimeoutError ||
     error instanceof ServerError ||
-    (error instanceof SpooledError && error.statusCode === 408)
+    (error instanceof SpooledError &&
+      (error.statusCode === 408 || error.code === INVALID_RESPONSE))
+  );
+}
+
+/**
+ * The answer came from something in front of the API, or it cannot be read: it
+ * decides nothing.
+ */
+export function isNoVerdict(error: unknown): boolean {
+  return (
+    isForeign(error) ||
+    (error instanceof SpooledError && error.code === INVALID_RESPONSE)
   );
 }
 
 /** An answer of the API itself, which knows about the job. */
 export function isVerdict(error: unknown): error is SpooledError {
-  return error instanceof SpooledError && !isForeign(error);
+  return error instanceof SpooledError && !isNoVerdict(error);
 }
 
 /**
@@ -139,8 +155,9 @@ export function isJobFinished(error: unknown): boolean {
 /**
  * The server could not be reached or asked to come back: the same request may
  * well succeed later. An answer that is not the API's (the 404 page of a proxy
- * while the API restarts) counts as "not reached", whatever its status. Only a
- * 413 does not: what is too large for a proxy stays too large.
+ * while the API restarts) counts as "not reached", whatever its status, and so
+ * does a success that cannot be read. Only a 413 does not: what is too large for
+ * a proxy stays too large.
  */
 export function isUnreachable(error: unknown): boolean {
   if (!(error instanceof SpooledError)) {
@@ -148,7 +165,7 @@ export function isUnreachable(error: unknown): boolean {
   }
   const { statusCode } = error;
   return (
-    (isForeign(error) && statusCode !== 413) ||
+    (isNoVerdict(error) && statusCode !== 413) ||
     (statusCode === 0 && !(error instanceof UnsupportedOperationError)) ||
     statusCode === 408 ||
     statusCode === 429 ||
