@@ -43,11 +43,7 @@ export type WorkerStatus = "healthy" | "degraded" | "offline" | "draining";
 
 /** Workflow status enum values */
 export type WorkflowStatus =
-  | "pending"
-  | "running"
-  | "completed"
-  | "failed"
-  | "cancelled";
+  "pending" | "running" | "completed" | "failed" | "cancelled";
 
 /** Plan tier enum values */
 export type PlanTier = "free" | "starter" | "pro" | "enterprise";
@@ -62,7 +58,8 @@ export type WebhookDeliveryStatus = "pending" | "success" | "failed";
  * Webhook event types.
  *
  * `job.deadlettered`, `job.retried`, `workflow.completed` and
- * `workflow.failed` need API 0.1.122 or later. The SDK does not check event
+ * `workflow.failed` need API 0.1.122 or later, `workflow.cancelled` 0.1.135.
+ * The SDK does not check event
  * names in responses: a name newer than this list is passed through as a
  * string, so give a `switch` over it a `default` branch.
  */
@@ -84,7 +81,9 @@ export type WebhookEventType =
   /** A workflow finished; announced at most once, up to ~10 s late. */
   | "workflow.completed"
   /** A workflow failed; announced at most once, up to ~10 s late. */
-  | "workflow.failed";
+  | "workflow.failed"
+  /** A workflow was cancelled; announced at most once. */
+  | "workflow.cancelled";
 
 /**
  * Body format of an outgoing webhook (API 0.1.122+).

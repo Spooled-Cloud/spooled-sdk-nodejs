@@ -189,6 +189,11 @@ failed, even though the stop was requested meanwhile; `ctx.signal` is not aborte
 grace period. Handlers still running when it ends are aborted and failed with "Worker shutdown
 timeout". The worker deregisters last.
 
+A job that was claimed but whose handler has not begun when you call `stop()` (the answer to a claim
+arrives during the stop, say) is not started. It is given back with `release`: another worker can
+claim it at once, and no retry is counted. A server before API 0.1.134 cannot take jobs back, so
+there such a job runs like the others.
+
 If a job has `timeoutSeconds`, the worker aborts the handler (`ctx.signal`) when it runs longer,
 emits `job:timeout`, and fails the job with "Job timeout exceeded". When the worker loses the job's
 lease (it was suspended, or cut off from the server, for longer than `leaseDuration`), it aborts the
@@ -200,19 +205,38 @@ accepts) fails the job with that reason. What cannot be reported in time is an `
 
 Give any worker that restarts a stable `workerId` (1-128 chars, `[A-Za-z0-9._-]`). Registration then
 upserts a single row instead of using a new UUID each start, which otherwise leaves the previous
-registration counting against your plan's worker limit until the stale-worker reaper clears it
-(~2 minutes). Worker ids are global across all Spooled accounts, so an id another account already
-uses (such as `worker-1`) is rejected with HTTP 409. Build it from a prefix, the host name and a
-random suffix, generate it once and keep it (a file, or `SPOOLED_WORKER_ID` in your deployment
-config): host names alone repeat across accounts (AWS default host names all look like
-`ip-172-31-x-y`). [docs/workers.md](./docs/workers.md#stable-worker-ids) has the code.
+registration counting against your plan's worker limit until it has been silent for 90 seconds (two
+minutes before API 0.1.135). Worker ids belong to your organization (API 0.1.134+), and processes
+that run at the same time need different ones, so build it from a prefix, the host name and a random
+suffix, generate it once and keep it (a file, or `SPOOLED_WORKER_ID` in your deployment config).
+[docs/workers.md](./docs/workers.md#stable-worker-ids) has the code.
 `workers.get()` and `workers.list()` report `jobsProcessed` and `jobsFailed` per worker
-(API 0.1.122+).
+(API 0.1.122+). From API 0.1.135 the list comes in pages of at most 100:
+`workers.listPage({ limit, offset })` says in `hasMore` whether another one follows.
 
 If you process jobs without `SpooledWorker` (`jobs.claim()` and then `jobs.complete()`,
 `jobs.fail()` or `jobs.heartbeat()`), pass the claimed job's `leaseId` on every one of those calls.
 The API requires it: a call without it fails with a `ValidationError` (HTTP 422), and a stale lease
-with HTTP 409. `SpooledWorker` does this for you.
+with HTTP 409. `SpooledWorker` does this for you. (`leaseId` stays optional in the types so that
+existing programs keep compiling.)
+
+A worker of your own that has to stop before it has started on a claimed job can give it back
+(API 0.1.134+). Without this the job waits for its lease to end, and that counts as a retry:
+
+```typescript
+const { jobs } = await client.jobs.claim({
+  queueName: "emails",
+  workerId: "worker-1",
+});
+for (const job of jobs) {
+  await client.jobs.release(job.id, {
+    workerId: "worker-1",
+    leaseId: job.leaseId!,
+  });
+}
+```
+
+Over gRPC the same call is `client.grpc.queue.release({ jobId, workerId, leaseId })`.
 
 ### Workflows (DAGs)
 
@@ -323,7 +347,7 @@ const deliveries = await client.webhooks.getDeliveries(webhookId);
 ```
 
 API 0.1.122 added the events `job.deadlettered`, `job.retried`, `workflow.completed` and
-`workflow.failed`, and `format`, which sends each delivery as a chat message that a Slack, Discord
+`workflow.failed` (0.1.135 added `workflow.cancelled`), and `format`, which sends each delivery as a chat message that a Slack, Discord
 or Teams (legacy Office 365 connector) incoming-webhook URL accepts as it is.
 
 Give the webhook a `secret` and check it where you receive the deliveries. Pass the raw body, not the

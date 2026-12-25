@@ -16,9 +16,10 @@ export interface SpooledWorkerOptions {
    *
    * Set this on any worker that restarts or redeploys: registration becomes an
    * upsert, so the process reuses one row instead of leaving the previous
-   * registration to occupy the plan worker cap until the stale-worker reaper
-   * clears it (~2 minutes). Omit it and every new `SpooledWorker` gets a UUID.
-   * An id owned by a different organization is rejected with HTTP 409.
+   * registration to occupy the plan worker cap until it has been silent for
+   * 90 seconds. Omit it and every new `SpooledWorker` gets a UUID. Ids belong to
+   * your organization (API 0.1.134+); processes that run at the same time need
+   * different ones.
    */
   workerId?: string;
   /** Worker hostname (default: auto-detected) */

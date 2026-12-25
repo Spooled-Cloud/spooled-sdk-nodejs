@@ -46,6 +46,16 @@ function expectLeaseWire(
 }
 
 describe("gRPC lease wire contract", () => {
+  it("knows Release, with the lease at field 3", () => {
+    expect(definition["spooled.v1.QueueService"]).toHaveProperty("Release");
+    expectLeaseWire(
+      "ReleaseRequest",
+      { jobId: "job_1", workerId: "worker_1", leaseId: "lease_release" },
+      3,
+      "lease_release",
+    );
+  });
+
   it("serializes Job.lease_id unchanged at field 19", () => {
     expectLeaseWire(
       "Job",

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-24
+### Added
+
+- `jobs.release()` and `grpc.queue.release()` give a claimed job back without running it: it can be
+  claimed again at once and no retry is counted (API 0.1.134+).
+- `workers.list()` takes `limit` and `offset`, and `workers.listPage()` also says whether another
+  page follows (API 0.1.135+). Until now only the first 100 workers could be read.
+- The webhook event `workflow.cancelled`, `lastRunStatus` of schedules and `updatedAt` of job
+  summaries (API 0.1.135+).
+
+### Fixed
+
+- `client.realtime({ retryInitialConnect: true })` no longer rejects when the API cannot be reached
+  for the first sign-in. It returns the connection, which signs in on each attempt until it gets
+  through. A refused key still rejects at once.
+
+### Changed
+
+- `SpooledWorker` no longer starts a job whose handler has not begun when `stop()` is called, for
+  example one from a claim that is answered during the stop. It gives the job back, so another
+  worker gets it at once. No `job:completed` or `job:failed` event is emitted for it. With a server
+  before API 0.1.134 such jobs run as before.
+
 ## [1.8.0] - 2026-12-24
 
 A worker keeps its jobs and results through a short outage, notices every lost

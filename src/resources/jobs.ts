@@ -10,7 +10,11 @@ import type {
   QueryParams,
   RequestOptions,
 } from "../utils/http.js";
-import { isAlreadyCompleted, isAlreadyFailed } from "../utils/ack.js";
+import {
+  isAlreadyCompleted,
+  isAlreadyFailed,
+  isLeaseExpired,
+} from "../utils/ack.js";
 import { idSegment } from "../utils/path.js";
 import { coerceFailureMessage } from "../utils/failure.js";
 import { hasMoreFromHeaders, toQueryTimestamp } from "../utils/paging.js";
@@ -29,6 +33,7 @@ import type {
   ClaimJobsResult,
   CompleteJobParams,
   FailJobParams,
+  ReleaseJobParams,
   JobHeartbeatParams,
   BoostPriorityResponse,
   BulkEnqueueParams,
@@ -297,6 +302,37 @@ export class JobsResource {
       `/jobs/${idSegment(id, "job id")}/fail`,
       { ...params, error: coerceFailureMessage(params.error) },
       isAlreadyFailed,
+      options,
+    );
+  }
+
+  /**
+   * Give a claimed job back, for a worker that stops before it has started on
+   * it (API 0.1.134+). The job can be claimed again at once and no retry is
+   * counted.
+   *
+   * Rejects with a `ConflictError` (`LEASE_EXPIRED`) when this worker does not
+   * hold the job any more, and with a `NotFoundError` for an unknown job or an
+   * older server. Retried like {@link JobsResource.complete}.
+   *
+   * @example
+   * ```typescript
+   * const { jobs } = await client.jobs.claim({ queueName: "emails", workerId });
+   * for (const job of jobs) {
+   *   await client.jobs.release(job.id, { workerId, leaseId: job.leaseId! });
+   * }
+   * ```
+   */
+  async release(
+    id: string,
+    params: ReleaseJobParams,
+    options?: RequestOptions,
+  ): Promise<{ success: boolean }> {
+    // A lost answer and then "you do not hold it": the first try gave it back.
+    return this.ack(
+      `/jobs/${idSegment(id, "job id")}/release`,
+      params,
+      isLeaseExpired,
       options,
     );
   }

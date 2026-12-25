@@ -5,7 +5,8 @@
  */
 
 import type { SpooledClientConfig } from "./config.js";
-import { AuthenticationError } from "./errors.js";
+import { AuthenticationError, ServerError } from "./errors.js";
+import { isUnreachable } from "./utils/ack.js";
 import { decodeJwtExp, SpooledRestClient } from "./rest-client.js";
 import { SpooledRealtime } from "./realtime/index.js";
 import type { SpooledRealtimeOptions } from "./realtime/index.js";
@@ -120,8 +121,17 @@ export class SpooledClient extends SpooledRestClient {
    * ```
    */
   async realtime(options?: SpooledRealtimeOptions): Promise<SpooledRealtime> {
-    // Get an initial JWT (fails fast on auth errors at call time).
-    const token = await this.getJwtToken();
+    // Get an initial JWT (fails fast on auth errors at call time). With
+    // `retryInitialConnect` an API that is away is no reason to fail: the
+    // connection asks for the token again on every attempt.
+    let token = "";
+    try {
+      token = await this.getJwtToken();
+    } catch (error) {
+      const passes = isUnreachable(error) || error instanceof ServerError;
+      if (!options?.retryInitialConnect || !passes) throw error;
+      this.config.debug?.("Realtime sign-in failed, will try again", error);
+    }
 
     const realtime = new SpooledRealtime({
       baseUrl: this.config.baseUrl,

@@ -57,14 +57,11 @@ function publishJobs(): void {
 /** What arrives of `publishJobs()`; the ping after it says that all is there. */
 async function received(): Promise<string[]> {
   seen.length = 0;
-  let pinged = false;
-  const last = "2026-02-02T00:00:00Z";
-  const off = realtime.on("ping", (event) => {
-    if (JSON.stringify(event).includes(last.slice(0, 10))) pinged = true;
-  });
+  const pings: string[] = [];
+  const off = realtime.on("ping", (data) => pings.push(JSON.stringify(data)));
   publishJobs();
-  server.ping(last);
-  await until(() => expect(pinged).toBe(true));
+  const mark = server.ping().slice(0, 19);
+  await until(() => expect(pings.join()).toContain(mark));
   off();
   return [...seen];
 }

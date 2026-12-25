@@ -50,6 +50,7 @@ export class RealtimeServer {
   /** Accept the TCP connection and never answer. */
   mute = false;
   port = 0;
+  private pings = 0;
 
   private http = createServer();
   private readonly tcp = new Set<Socket>();
@@ -99,9 +100,16 @@ export class RealtimeServer {
   }
 
   /** The keep-alive message of the server. */
-  /** `at` marks this ping: the server also sends one to every new socket. */
-  ping(at?: string): void {
-    for (const { ws } of this.openSockets) ws.send(ping(at));
+  /**
+   * The server also sends a ping to every new socket, like the real one, so a
+   * test must not wait for just any ping. This one carries a timestamp that no
+   * other ping has, which is returned to wait for.
+   */
+  ping(): string {
+    const at = new Date(Date.UTC(2030, 0, 1) + ++this.pings * 1000);
+    const mark = at.toISOString();
+    for (const { ws } of this.openSockets) ws.send(ping(mark));
+    return mark;
   }
 
   /** Publish an event to every open socket and stream that asked for it. */

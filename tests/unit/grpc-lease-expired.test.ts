@@ -35,6 +35,7 @@ vi.mock("../../src/grpc/loader.js", () => {
     Complete = unary({ success: true });
     Fail = unary({ success: true, willRetry: false });
     RenewLease = unary({ success: true });
+    Release = unary({ success: true });
     GetJob = unary({ job: null });
     GetQueueStats = unary({ queueName: "test", pending: 0 });
     StreamJobs = vi.fn(() => ({ on: vi.fn(), cancel: vi.fn() }));
@@ -76,7 +77,7 @@ const LEASE_MISMATCH =
 
 function failUnary(
   client: SpooledGrpcClient,
-  method: "RenewLease" | "Complete" | "Fail",
+  method: "RenewLease" | "Complete" | "Fail" | "Release",
   details: string,
 ): void {
   const queueClient = (
@@ -99,7 +100,7 @@ function failUnary(
 }
 
 async function captureLeaseError(
-  method: "RenewLease" | "Complete" | "Fail",
+  method: "RenewLease" | "Complete" | "Fail" | "Release",
   details: string,
   call: (client: SpooledGrpcClient) => Promise<unknown>,
 ): Promise<unknown> {
@@ -121,6 +122,23 @@ async function captureLeaseError(
 describe("gRPC lease loss", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("sends Release and maps its lost lease to LEASE_EXPIRED", async () => {
+    const lease = { jobId: "job_1", workerId: "w", leaseId: "lease_1" };
+    const client = new SpooledGrpcClient({
+      address: "localhost:50051",
+      apiKey: "sk_test",
+    });
+    await expect(client.queue.release(lease)).resolves.toEqual({
+      success: true,
+    });
+    client.close();
+
+    const error = await captureLeaseError("Release", "Lease expired", (c) =>
+      c.queue.release(lease),
+    );
+    expect(error).toMatchObject({ code: "LEASE_EXPIRED" });
   });
 
   it("maps RenewLease FAILED_PRECONDITION 'Lease expired' to LEASE_EXPIRED", async () => {

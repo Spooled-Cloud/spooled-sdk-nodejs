@@ -54,6 +54,13 @@ export interface WorkerSummary {
   jobsFailed?: number;
 }
 
+/** Which page of the workers to list (API 0.1.135+) */
+export interface ListWorkersParams {
+  /** 1 to 100; default 100 */
+  limit?: number;
+  offset?: number;
+}
+
 /** Parameters for registering a worker */
 export interface RegisterWorkerParams {
   /** Queue name to process */
@@ -64,10 +71,10 @@ export interface RegisterWorkerParams {
    * Supplying one makes registration an upsert, so a restarting worker reuses
    * a single row and re-registering an id you already own is not charged
    * against the plan worker cap. Omit it and the server mints a UUID, which
-   * means every restart leaves the old row occupying the cap until the
-   * stale-worker reaper clears it (~2 minutes) — enough for a crash-looping
-   * worker on a tight plan to 429 itself out of registering. An id owned by a
-   * different organization is rejected with HTTP 409.
+   * means every restart leaves the old row occupying the cap until it has
+   * been silent for 90 seconds — enough for a crash-looping worker on a tight
+   * plan to 429 itself out of registering. Ids belong to your organization (API
+   * 0.1.134+; before that, one of another organization was refused with 409).
    */
   workerId?: string;
   /** Worker hostname */

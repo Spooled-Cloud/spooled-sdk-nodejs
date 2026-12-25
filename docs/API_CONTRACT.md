@@ -275,6 +275,7 @@ interface JobSummary {
   scheduled_at?: string;
   started_at?: string;
   completed_at?: string;
+  updated_at?: string; // API 0.1.135+
 }
 
 interface JobStats {
@@ -351,6 +352,19 @@ type FailJobRequest = {
 ```
 
 **Response:** `{ success: true }` or `{ success: false, error: string }`
+
+### POST /api/v1/jobs/{id}/release
+
+Gives a claimed job back, without counting a retry (API 0.1.134+).
+
+```typescript
+type ReleaseJobRequest = {
+  worker_id: string;
+  lease_id: string; // required; stale token => 409 LEASE_EXPIRED
+};
+```
+
+**Response:** `{ success: true }`
 
 ### POST /api/v1/jobs/{id}/heartbeat
 
@@ -501,6 +515,8 @@ interface Worker {
   jobs_failed: number; // API 0.1.122+: failed attempts reported while holding the lease
 }
 
+// GET /api/v1/workers (API 0.1.135+): ?limit=1..100 (default 100)&offset=
+// The body is an array; the X-Has-More header says whether another page follows.
 interface WorkerSummary {
   id: string;
   queue_name: string;
@@ -542,9 +558,10 @@ interface WorkerHeartbeatRequest {
 `worker_id` is optional and controls how a re-registering process is counted. Supplying a stable id
 makes registration an upsert: the worker reuses one row, and re-registering an id the organization
 already owns is not charged against the plan worker cap. Omitting it makes the server mint a UUID,
-so every restart leaves the previous row counting against the cap until the stale-worker reaper
-clears it (~2 minutes) — enough for a crash-looping worker on a tight plan to 429 itself out of
-registering. An id owned by a different organization returns `409`.
+so every restart leaves the previous row counting against the cap until it has been
+silent for 90 seconds (two minutes before API 0.1.135) — enough for a crash-looping worker on a tight
+plan to 429 itself out of registering. Ids belong to the organization (before API 0.1.134 an id of
+another one returned `409`).
 
 ---
 
@@ -579,6 +596,7 @@ interface Schedule {
   timeout_seconds: number;
   is_active: boolean;
   last_run_at?: string;
+  last_run_status?: "running" | "success" | "failed" | null; // API 0.1.135+
   next_run_at?: string;
   run_count: number;
   tags?: object;
@@ -735,6 +753,7 @@ Valid event types:
 - `job.retried` (API 0.1.122+) — a job, DLQ or workflow retry put the job back to `pending`
 - `workflow.completed` / `workflow.failed` (API 0.1.122+) — announced at most once, by a scheduler
   pass every 10 s; treat them as a prompt and confirm with `GET /workflows/{id}`
+- `workflow.cancelled` (API 0.1.135+) — once per workflow, same body as `workflow.failed`
 
 ### Webhook Formats
 

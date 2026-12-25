@@ -77,9 +77,8 @@ const grpcClient = new SpooledGrpcClient({
 
 // No workerId: the server generates one and returns it. A stable workerId
 // (proto field 7) makes a restart update the same worker instead of adding one
-// that counts against the plan's worker limit, but ids are global across all
-// accounts (another account's id is ALREADY_EXISTS / 409), so it must be unique
-// to you: see "Stable Worker IDs" in workers.md.
+// that counts against the plan's worker limit. Processes that run at the same
+// time need different ids: see "Stable Worker IDs" in workers.md.
 const { workerId } = await grpcClient.workers.register({
   queueName: "emails",
   hostname: hostname(),

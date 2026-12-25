@@ -92,9 +92,8 @@ const client = new SpooledClient({ apiKey: "sp_live_..." });
 const worker = new SpooledWorker(client, {
   queueName: "my-first-queue",
   concurrency: 5,
-  // No workerId: the server generates one on every start. Worker ids are global
-  // across all Spooled accounts; to keep one across restarts, see "Stable Worker
-  // IDs" in workers.md.
+  // No workerId: the server generates one on every start. To keep one across
+  // restarts, see "Stable Worker IDs" in workers.md.
 });
 
 // Define how to process each job

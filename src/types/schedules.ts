@@ -26,6 +26,13 @@ export interface Schedule {
   timeoutSeconds: number;
   isActive: boolean;
   lastRunAt?: string;
+  /**
+   * How the last run ended (API 0.1.135+): `running` while its job has not
+   * ended, `failed` when the job was dead-lettered or cancelled or the run
+   * could not create one, `null` before the first run. A newer server may send
+   * other values.
+   */
+  lastRunStatus?: "running" | "success" | "failed" | (string & {}) | null;
   nextRunAt?: string;
   runCount: number;
   tags?: JsonValue;

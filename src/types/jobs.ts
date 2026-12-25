@@ -57,6 +57,8 @@ export interface JobSummary {
   /** From list/DLQ `last_error` (null/absent when none). */
   lastError?: string | null;
   createdAt: string;
+  /** When the job last changed (API 0.1.135+). */
+  updatedAt?: string;
   scheduledAt?: string;
   startedAt?: string;
   completedAt?: string;
@@ -211,6 +213,14 @@ export interface FailJobParams {
    * requires it: without it the call is a 422 `ValidationError`.
    */
   leaseId?: string;
+}
+
+/** Parameters for giving a claimed job back */
+export interface ReleaseJobParams {
+  /** The worker that claimed the job */
+  workerId: string;
+  /** `leaseId` of the claimed job */
+  leaseId: string;
 }
 
 /** Parameters for job heartbeat that name the length of the lease */

@@ -5,23 +5,46 @@
  */
 
 import type { HttpClient, RequestOptions } from "../utils/http.js";
+import { HAS_MORE_HEADER } from "../utils/paging.js";
 import { idSegment } from "../utils/path.js";
+import type { ListPage } from "../types/common.js";
 import type {
   Worker,
   WorkerSummary,
   RegisterWorkerParams,
   RegisterWorkerResponse,
   WorkerHeartbeatParams,
+  ListWorkersParams,
 } from "../types/workers.js";
 
 export class WorkersResource {
   constructor(private readonly http: HttpClient) {}
 
   /**
-   * List all workers
+   * List workers, those that report first, at most 100 in one call.
+   * {@link WorkersResource.listPage} tells whether there are more.
    */
-  async list(): Promise<WorkerSummary[]> {
-    return this.http.get<WorkerSummary[]>("/workers");
+  async list(params?: ListWorkersParams): Promise<WorkerSummary[]> {
+    return (await this.listPage(params)).data;
+  }
+
+  /**
+   * List one page of workers with `hasMore` from the `X-Has-More` header. The
+   * next page starts at `offset + data.length`.
+   *
+   * A server older than API 0.1.135 has no paging: it sends the first 100
+   * whatever `params` say, and no such header, so `hasMore` is then `false`.
+   */
+  async listPage(params?: ListWorkersParams): Promise<ListPage<WorkerSummary>> {
+    const response = await this.http.request<WorkerSummary[]>("/workers", {
+      method: "GET",
+      params: { limit: params?.limit, offset: params?.offset },
+    });
+    const more = response.headers.get(HAS_MORE_HEADER);
+    return {
+      data: response.data ?? [],
+      hasMore: more?.trim().toLowerCase() === "true",
+    };
   }
 
   /**

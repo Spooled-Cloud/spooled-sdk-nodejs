@@ -33,6 +33,8 @@ import type {
   GrpcFailResponse,
   GrpcLeaseRenewal,
   GrpcRenewLeaseResponse,
+  GrpcReleaseRequest,
+  GrpcReleaseResponse,
   GrpcGetJobRequest,
   GrpcGetJobResponse,
   GrpcGetQueueStatsRequest,
@@ -79,6 +81,7 @@ interface QueueServiceClient extends grpc.Client {
   Complete: UnaryMethod<GrpcCompleteRequest, GrpcCompleteResponse>;
   Fail: UnaryMethod<GrpcFailRequest, GrpcFailResponse>;
   RenewLease: UnaryMethod<GrpcLeaseRenewal, GrpcRenewLeaseResponse>;
+  Release: UnaryMethod<GrpcReleaseRequest, GrpcReleaseResponse>;
   GetJob: UnaryMethod<GrpcGetJobRequest, GrpcGetJobResponse>;
   GetQueueStats: UnaryMethod<
     GrpcGetQueueStatsRequest,
@@ -322,6 +325,34 @@ export class GrpcQueueOperations {
     return promisify(
       this.client,
       this.client.RenewLease,
+      params,
+      this.metadata,
+      this.timeoutMs,
+    );
+  }
+
+  /**
+   * Give a claimed job back, for a worker that stops before it has started on
+   * it (API 0.1.134+). The job can be claimed again at once and no retry is
+   * counted.
+   *
+   * Rejects with a `ConflictError` (`LEASE_EXPIRED`) when this worker does not
+   * hold the job any more, and with a `ServerError` (`GRPC_UNIMPLEMENTED`) from
+   * an older server.
+   *
+   * @example
+   * ```typescript
+   * await client.grpc.queue.release({
+   *   jobId: job.id,
+   *   workerId: "worker-1",
+   *   leaseId: job.leaseId!,
+   * });
+   * ```
+   */
+  async release(params: GrpcReleaseRequest): Promise<GrpcReleaseResponse> {
+    return promisify(
+      this.client,
+      this.client.Release,
       params,
       this.metadata,
       this.timeoutMs,

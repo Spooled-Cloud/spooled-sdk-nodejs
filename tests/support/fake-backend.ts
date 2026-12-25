@@ -231,7 +231,10 @@ export class FakeBackend {
     if (job.leaseUntil! <= Date.now() || job.leaseId !== body.lease_id) {
       return LEASE_EXPIRED;
     }
-    if (action === "heartbeat") {
+    if (action === "release") {
+      job.status = "pending";
+      job.workerId = job.leaseId = job.leaseUntil = undefined;
+    } else if (action === "heartbeat") {
       job.leaseUntil = Date.now() + body.lease_duration_secs * 1000;
     } else if (action === "complete") {
       job.status = "completed";

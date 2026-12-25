@@ -52,6 +52,11 @@ const ID_CALLS: Array<[string, Call, string]> = [
     "POST /jobs/ID/fail",
   ],
   [
+    "jobs.release",
+    (c, id) => c.jobs.release(id, lease),
+    "POST /jobs/ID/release",
+  ],
+  [
     "jobs.heartbeat",
     (c, id) => c.jobs.heartbeat(id, { ...lease, leaseDurationSecs: 30 }),
     "POST /jobs/ID/heartbeat",

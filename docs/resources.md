@@ -205,6 +205,23 @@ await client.jobs.heartbeat("job_id", {
 });
 ```
 
+### Release
+
+Give a claimed job back without running it (API 0.1.134+). It can be claimed again at once and no
+retry is counted. A second release, or one after the lease was lost, is a `ConflictError`
+(`LEASE_EXPIRED`).
+
+```typescript
+await client.jobs.release("job_id", {
+  workerId: "worker-1",
+  leaseId: claimedJob.leaseId!,
+});
+```
+
+Only the calls a worker makes take request options such as `{ signal }`: `claim`, `complete`,
+`fail`, `release` and `heartbeat` of jobs, and `register`, `heartbeat` and `deregister` of workers.
+Other calls end by the client's `timeout`.
+
 ### Dead Letter Queue
 
 ```typescript
@@ -359,6 +376,9 @@ const runs = await client.schedules.getHistory("schedule_id", 10);
 // Last 10 executions
 ```
 
+A schedule also reports `lastRunStatus` (API 0.1.135+): `running`, `success`, `failed`, or `null`
+before its first run.
+
 ---
 
 ## Workflows
@@ -435,7 +455,7 @@ const webhook = await client.webhooks.create({
 Events: `job.created`, `job.started`, `job.completed`, `job.failed`, `job.cancelled`,
 `queue.paused`, `queue.resumed`, `worker.registered`, `worker.deregistered`,
 `schedule.triggered`, and since API 0.1.122 `job.deadlettered`, `job.retried`,
-`workflow.completed` and `workflow.failed`. `format` (API 0.1.122+) makes the delivery a chat
+`workflow.completed` and `workflow.failed`, and since 0.1.135 `workflow.cancelled`. `format` (API 0.1.122+) makes the delivery a chat
 message the chat service's incoming-webhook URL accepts as it is; `teams` is the legacy Office 365
 connector card. `update(id, { format })` changes it; omitting it keeps the current one. Values newer
 than the SDK's types come back as plain strings.
@@ -555,7 +575,12 @@ const result = await client.webhooks.retryDelivery("webhook_id", "delivery_id");
 ### List Workers
 
 ```typescript
-const workers = await client.workers.list();
+const workers = await client.workers.list(); // API 0.1.135+: at most 100
+
+const page = await client.workers.listPage({ limit: 50, offset: 0 });
+if (page.hasMore) {
+  // ask again with offset + page.data.length
+}
 ```
 
 ### Get Worker
@@ -587,9 +612,9 @@ const registration = await client.workers.register({
 `workerId` is optional but worth setting on anything that restarts. With a stable id, registration
 is an upsert: the process reuses one row, and re-registering an id you already own is not charged
 against the plan worker cap. Omit it and the server mints a UUID, so every restart leaves the old
-row counting against the cap until the stale-worker reaper clears it (~2 minutes) — enough for a
-crash-looping worker on a tight plan to 429 itself out of registering. An id owned by a different
-organization is rejected with HTTP 409.
+row counting against the cap until it has been silent for 90 seconds (two minutes before API 0.1.135)
+— enough for a crash-looping worker on a tight plan to 429 itself out of registering. Ids belong to
+your organization (API 0.1.134+).
 
 ### Heartbeat
 

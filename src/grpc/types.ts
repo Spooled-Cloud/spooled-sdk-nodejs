@@ -235,6 +235,19 @@ export interface GrpcRenewLeaseResponse {
   newExpiresAt?: GrpcTimestamp | string | null;
 }
 
+/** Give a claimed job back */
+export interface GrpcReleaseRequest {
+  jobId: string;
+  workerId: string;
+  /** `leaseId` of the dequeued job */
+  leaseId: string;
+}
+
+/** Release response */
+export interface GrpcReleaseResponse {
+  success: boolean;
+}
+
 /** Get job request */
 export interface GrpcGetJobRequest {
   jobId: string;
@@ -320,9 +333,8 @@ export interface GrpcRegisterWorkerRequest {
    *
    * Send the same id after a restart and the server updates that worker
    * instead of adding one, so a restarting worker does not count twice against
-   * the plan's worker limit. Omitted or empty: the server assigns a new id. An
-   * id that another organization already uses fails with ALREADY_EXISTS
-   * (`ConflictError`). Servers older than API 0.1.119 ignore the field.
+   * the plan's worker limit. Omitted or empty: the server assigns a new id. Ids
+   * belong to your organization (API 0.1.134+). Servers older than API 0.1.119 ignore the field.
    */
   workerId?: string;
 }

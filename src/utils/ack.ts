@@ -92,6 +92,27 @@ export function isNotFound(error: unknown): boolean {
   );
 }
 
+/** 409 `LEASE_EXPIRED`: the lease ran out, or the job was given back. */
+export function isLeaseExpired(error: unknown): boolean {
+  return (
+    isVerdict(error) &&
+    error.statusCode === 409 &&
+    error.code.toUpperCase() === "LEASE_EXPIRED"
+  );
+}
+
+/**
+ * The server has no way to give a job back (API before 0.1.134): a 404 that is
+ * not its answer about a job.
+ */
+export function cannotRelease(error: unknown): boolean {
+  return (
+    error instanceof SpooledError &&
+    error.statusCode === 404 &&
+    !/\bjob not found\b/i.test(error.message)
+  );
+}
+
 /**
  * The worker does not hold the job any more.
  *
@@ -100,12 +121,7 @@ export function isNotFound(error: unknown): boolean {
  * went back to the queue or to another worker.
  */
 export function isLeaseLost(error: unknown): boolean {
-  return (
-    isNotFound(error) ||
-    (isVerdict(error) &&
-      error.statusCode === 409 &&
-      error.code.toUpperCase() === "LEASE_EXPIRED")
-  );
+  return isNotFound(error) || isLeaseExpired(error);
 }
 
 /**

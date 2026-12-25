@@ -21,6 +21,36 @@ afterEach(() => {
 describe("WorkersResource", () => {
   const createClient = () => new SpooledClient({ apiKey: "sk_test_123" });
 
+  describe("listPage", () => {
+    it("sends limit and offset and reads X-Has-More", async () => {
+      let search = "";
+      server.use(
+        http.get("https://api.spooled.cloud/api/v1/workers", ({ request }) => {
+          search = new URL(request.url).search;
+          return HttpResponse.json([], { headers: { "X-Has-More": "true" } });
+        }),
+      );
+      const page = await createClient().workers.listPage({
+        limit: 2,
+        offset: 4,
+      });
+      expect(search).toBe("?limit=2&offset=4");
+      expect(page.hasMore).toBe(true);
+    });
+
+    it("says there is no more when the server sends no header", async () => {
+      // An older server sends every worker at once, whatever the limit.
+      server.use(
+        http.get("https://api.spooled.cloud/api/v1/workers", () =>
+          HttpResponse.json([{ id: "a" }, { id: "b" }]),
+        ),
+      );
+      const page = await createClient().workers.listPage({ limit: 1 });
+      expect(page.hasMore).toBe(false);
+      expect(page.data).toHaveLength(2);
+    });
+  });
+
   describe("list", () => {
     it("should list workers", async () => {
       server.use(

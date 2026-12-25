@@ -18,6 +18,7 @@ import {
 import type { JsonValue } from "../types/common.js";
 import type { ClaimedJob } from "../types/jobs.js";
 import {
+  cannotRelease,
   isAlreadyCompleted,
   isAlreadyFailed,
   isJobFinished,
@@ -107,6 +108,13 @@ type HandlerOutcome =
   | { kind: "threw"; error: unknown }
   | { kind: "timeout" };
 
+/** A claimed job whose handler has not begun. */
+interface Unstarted {
+  job: ClaimedJob;
+  /** `job:claimed` was emitted for it */
+  announced: boolean;
+}
+
 /** What became of a request that was sent until it got through. */
 type Delivery =
   /** `sentAt`: when the attempt that got through was sent, on the clock of `now()` */
@@ -183,6 +191,10 @@ export class SpooledWorker {
   /** The claim request currently on the wire, so a stop can wait for its jobs. */
   private pollInFlight: Promise<void> | null = null;
   private failedPolls = 0;
+  /** Jobs that a stop keeps from starting, while they are given back. */
+  private givingBack: Promise<unknown> | null = null;
+  /** When the grace period of the current stop() ends. */
+  private stopDeadline = Infinity;
   /** Until then no claim follows another at once (on the clock of `now()`). */
   private calmUntil = 0;
   /** The last claim got as many jobs as it asked for: there are likely more. */
@@ -305,6 +317,8 @@ export class SpooledWorker {
     this.ended = null;
     this.failedPolls = 0;
     this.moreWaiting = false;
+    this.givingBack = null;
+    this.stopDeadline = Infinity;
 
     this.startPromise = this.registerAndRun(persistent);
     try {
@@ -387,7 +401,7 @@ export class SpooledWorker {
       config: {
         ...retry,
         // A plan's worker limit clears by itself, but not soon: the place of a
-        // worker that crashed is free again after about two minutes.
+        // worker that crashed is free again after about 90 seconds.
         retryOn: (error) =>
           error instanceof RateLimitError
             ? persistent || !error.isQuota
@@ -416,7 +430,9 @@ export class SpooledWorker {
    * Stop the worker gracefully.
    *
    * Drains: the worker stops claiming, then lets running handlers finish for
-   * up to `shutdownTimeout`. A handler that returns completes its job and one
+   * up to `shutdownTimeout`. Jobs that were claimed but whose handler has not
+   * begun are not started: they are given back, so that another worker gets
+   * them at once (with a server before API 0.1.134 they run like the others). A handler that returns completes its job and one
    * that throws fails it, even though a stop was requested meanwhile; its
    * `signal` is NOT aborted during the grace period. Only handlers still
    * running when the timeout ends are aborted and failed with "Worker shutdown
@@ -441,6 +457,7 @@ export class SpooledWorker {
 
   private async doStop(): Promise<void> {
     const deadline = now() + this.options.shutdownTimeout;
+    this.stopDeadline = deadline;
     this.state = "stopping";
     this.debug("Stopping worker...");
     this.stopping.abort();
@@ -487,6 +504,7 @@ export class SpooledWorker {
       ),
     );
     await settledBy(lastAnswer, acks);
+    await settledBy(lastAnswer, this.givingBack);
 
     // Stop worker heartbeat
     if (this.workerHeartbeatTimer) {
@@ -821,6 +839,7 @@ export class SpooledWorker {
     }
 
     const { signal } = this.intake;
+    const { workerId } = this;
     const claimedAt = now();
     this.lastPollAt = claimedAt;
     let delay: number;
@@ -829,23 +848,45 @@ export class SpooledWorker {
       const result = await this.client.jobs.claim(
         {
           queueName: this.options.queueName,
-          workerId: this.workerId,
+          workerId,
           limit: availableSlots,
           leaseDurationSecs: this.options.leaseDuration,
         },
         { signal, skipRetry: true },
       );
       if (signal.aborted) {
-        this.debug("Claim answered after the stop; its jobs will be requeued");
+        this.debug("Claim answered after the stop; giving its jobs back");
+        const late = result.jobs.map((job) => ({ job, announced: false }));
+        this.givingBack = this.giveBack(late, workerId, claimedAt, signal);
         return;
       }
 
       this.failedPolls = 0;
       this.moreWaiting = result.jobs.length >= availableSlots;
 
-      // Process claimed jobs
+      // Process claimed jobs. After a stop() none of them is started.
+      const notStarted: Unstarted[] = [];
       for (const job of result.jobs) {
-        this.processJob(job, claimedAt);
+        if (this.state !== "running") {
+          notStarted.push({ job, announced: false });
+          continue;
+        }
+        this.emit("job:claimed", { jobId: job.id, queueName: job.queueName });
+        // A listener may have called stop().
+        if (this.getState() === "running") {
+          this.processJob(job, claimedAt);
+        } else {
+          notStarted.push({ job, announced: true });
+        }
+      }
+      if (notStarted.length > 0) {
+        this.givingBack = this.giveBack(
+          notStarted,
+          workerId,
+          claimedAt,
+          signal,
+        );
+        await this.givingBack;
       }
       delay = this.pollDelay();
     } catch (error) {
@@ -887,9 +928,60 @@ export class SpooledWorker {
     );
   }
 
-  private processJob(job: ClaimedJob, claimedAt = now()): void {
-    this.emit("job:claimed", { jobId: job.id, queueName: job.queueName });
+  /**
+   * Give back jobs that a stop keeps from starting. A server that cannot take
+   * them back leaves them to this worker, which runs them as long as it still
+   * waits for jobs.
+   */
+  private async giveBack(
+    jobs: Unstarted[],
+    workerId: string,
+    claimedAt: number,
+    intake: AbortSignal,
+  ): Promise<void> {
+    await Promise.all(
+      jobs.map(async ({ job, announced }) => {
+        if (await this.release(job, workerId)) return;
+        if (intake.aborted || now() >= this.stopDeadline) return;
+        if (!announced) {
+          this.emit("job:claimed", { jobId: job.id, queueName: job.queueName });
+        }
+        this.processJob(job, claimedAt);
+      }),
+    );
+  }
 
+  /**
+   * Try once to give a job back, within the time the stop has left.
+   *
+   * @returns `false` if the server cannot do that, so that nothing has changed.
+   *   After anything else the job must not be run here: it was given back, is
+   *   not held any more, or nobody knows, and then its lease ends by itself.
+   */
+  private async release(job: ClaimedJob, workerId: string): Promise<boolean> {
+    const { leaseId } = job;
+    if (!leaseId || typeof this.client.jobs.release !== "function") {
+      return false;
+    }
+    const limit = this.stopDeadline + LAST_ANSWERS_MS - now();
+    if (limit <= 0) return true;
+    try {
+      await this.answerWithin(limit, (signal) =>
+        this.client.jobs.release(
+          job.id,
+          { workerId, leaseId },
+          { signal, skipRetry: true },
+        ),
+      );
+      this.debug(`Gave job ${job.id} back`);
+    } catch (error) {
+      this.debug(`Could not give job ${job.id} back`, error);
+      return !cannotRelease(error);
+    }
+    return true;
+  }
+
+  private processJob(job: ClaimedJob, claimedAt = now()): void {
     const abortController = new AbortController();
     const activeJob: ActiveJob = {
       executionId: Symbol(job.id),

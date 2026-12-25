@@ -100,16 +100,14 @@ Set `workerId` on any worker that restarts or redeploys. It must be 1-128 charac
 re-registering an id you already own is not charged against the plan worker cap.
 
 Leave it unset and every new `SpooledWorker` registers under a fresh UUID, so each restart leaves the previous
-registration counting against the cap until the stale-worker reaper clears it (~2 minutes). A worker
+registration counting against the cap until it has been silent for 90 seconds (two minutes before API 0.1.135). A worker
 that crash-loops on a tight plan can exhaust its own worker limit that way and start failing to
 register with HTTP 429.
 
-Worker ids are global across all Spooled accounts, not per organization. An id owned by a different
-organization is rejected with HTTP 409, so a generic id such as `worker-1` or `emails-worker-01` is
-likely taken, and so is a bare host name or pod name (`worker-0`, or an AWS default such as
-`ip-172-31-5-17`). Build the id from a prefix, the host name and a random suffix, generate it once,
-and keep it so every restart sends the same one; the random suffix is what makes it yours, since
-host names repeat across accounts:
+Worker ids belong to your organization (API 0.1.134 or later; before that, all customers shared them
+and an id somebody else used was refused with HTTP 409). Processes that run at the same time need
+different ids. Build the id from a prefix, the host name and a random suffix, generate it once, and
+keep it so every restart sends the same one:
 
 ```typescript
 import { randomBytes } from "node:crypto";
@@ -299,8 +297,10 @@ await worker.start();
 
 `stop()` drains the worker:
 
-1. The worker stops polling for new jobs. A claim already on the wire is waited
-   for, and its jobs are drained like the rest.
+1. The worker stops polling for new jobs. Jobs that are claimed but whose
+   handler has not begun, such as those of a claim already on the wire, are given
+   back (`release`): another worker gets them at once and no retry is counted.
+   With a server before API 0.1.134 they run like the others.
 2. Running handlers are left alone for up to `shutdownTimeout`. Their
    `ctx.signal` is **not** aborted merely because a stop was requested.
 3. A handler that returns is completed, and one that throws is failed, even
@@ -315,6 +315,10 @@ await worker.start();
 A server that does not answer cannot hold `stop()` up: it returns after `shutdownTimeout` and at most
 5 seconds more, and nothing of the worker keeps the process alive after that. A handler that ignores
 its signal can still do so itself.
+
+A running handler cannot be stopped from outside. One that ignores `ctx.signal` keeps running after
+its job was failed or given up and its slot was freed, so for that time more than `concurrency`
+handlers can run. Watch the signal, or pass it on to what the handler waits for.
 
 `stop()` may be called more than once, for example by a SIGTERM and a SIGINT handler: every call waits
 for the same drain. Called during `start()`, it ends the start, and `start()` resolves without having
