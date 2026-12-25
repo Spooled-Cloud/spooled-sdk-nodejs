@@ -70,6 +70,8 @@ export interface LinkEnd {
   unexplained?: boolean;
   /** Trying again gives the same answer. */
   final?: boolean;
+  /** The server has sent all there is: the end was expected, not a failure. */
+  finished?: boolean;
 }
 
 export type ResolvedRealtimeOptions = RealtimeConnectionOptions &
@@ -376,7 +378,8 @@ export abstract class RealtimeConnection extends RealtimeHub {
     attempt.reject(end.error);
   }
 
-  private reconnectOrStop({ error, refused, unexplained, final }: LinkEnd) {
+  private reconnectOrStop(end: LinkEnd) {
+    const { error, refused, unexplained, final, finished } = end;
     // A login per attempt would run into its rate limit in an outage. So a new
     // token only when the old one was refused, and only once in a row when that
     // is a guess.
@@ -399,7 +402,7 @@ export abstract class RealtimeConnection extends RealtimeHub {
       this.options.debug("Not reconnecting", error);
       this.established = false;
       this.refusals = 0;
-      this.setState("disconnected", error);
+      this.setState("disconnected", finished ? undefined : error);
       return;
     }
 

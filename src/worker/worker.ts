@@ -10,6 +10,7 @@ import type { SpooledRestClient } from "../rest-client.js";
 import { DEFAULT_CONFIG, SDK_VERSION, definedOptions } from "../config.js";
 import {
   ConflictError,
+  PayloadTooLargeError,
   RateLimitError,
   ServerError,
   TimeoutError,
@@ -1506,9 +1507,15 @@ async function settledBy(
   clearTimeout(timer);
 }
 
-/** The server read the result and will not take it, now or later. */
+/**
+ * The server read the result and will not take it, now or later. A 413 counts
+ * whoever sent it: the limit of a proxy is just as final.
+ */
 function isRefusedResult(error: Error): boolean {
-  return isVerdict(error) && [400, 413, 422, 500].includes(error.statusCode);
+  return (
+    error instanceof PayloadTooLargeError ||
+    (isVerdict(error) && [400, 422, 500].includes(error.statusCode))
+  );
 }
 
 /** Why a value has no JSON form, or `undefined` when it has one. */

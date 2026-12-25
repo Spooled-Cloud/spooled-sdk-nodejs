@@ -84,6 +84,7 @@ describe("a claim answered while the worker stops", () => {
   it.each([
     ["the lease is gone", 409, "LEASE_EXPIRED", "Job lease expired"],
     ["the job is not this worker's", 404, "NOT_FOUND", "Job not found"],
+    ["the job is gone", 404, "NOT_FOUND", "Resource not found"],
     ["the server fails", 500, "INTERNAL", "boom"],
   ])("is not run, silently, when %s", async (_n, status, code, message) => {
     backend.addJob();

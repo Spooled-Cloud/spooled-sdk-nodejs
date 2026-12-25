@@ -103,13 +103,13 @@ export function isLeaseExpired(error: unknown): boolean {
 
 /**
  * The server has no way to give a job back (API before 0.1.134): a 404 that is
- * not its answer about a job.
+ * not its answer about a job, "Resource not found".
  */
 export function cannotRelease(error: unknown): boolean {
   return (
     error instanceof SpooledError &&
     error.statusCode === 404 &&
-    !/\bjob not found\b/i.test(error.message)
+    !/\b(job|resource) not found\b/i.test(error.message)
   );
 }
 
@@ -139,7 +139,8 @@ export function isJobFinished(error: unknown): boolean {
 /**
  * The server could not be reached or asked to come back: the same request may
  * well succeed later. An answer that is not the API's (the 404 page of a proxy
- * while the API restarts) counts as "not reached", whatever its status.
+ * while the API restarts) counts as "not reached", whatever its status. Only a
+ * 413 does not: what is too large for a proxy stays too large.
  */
 export function isUnreachable(error: unknown): boolean {
   if (!(error instanceof SpooledError)) {
@@ -147,7 +148,7 @@ export function isUnreachable(error: unknown): boolean {
   }
   const { statusCode } = error;
   return (
-    isForeign(error) ||
+    (isForeign(error) && statusCode !== 413) ||
     (statusCode === 0 && !(error instanceof UnsupportedOperationError)) ||
     statusCode === 408 ||
     statusCode === 429 ||

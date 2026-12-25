@@ -274,6 +274,32 @@ describe("SSE subscriptions", () => {
     expect(realtime.getState()).toBe("disconnected");
   });
 
+  it("ends without an error when its only job is finished", async () => {
+    const warn = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    try {
+      make({ type: "sse" });
+      const follow = async (job: string) => {
+        await realtime.subscribe({ jobId: job });
+        const finished = { job_id: job, queue_name: "a", old_status: "" };
+        server.publish("JobStatusChange", {
+          ...finished,
+          new_status: "completed",
+        });
+        server.streams.at(-1)?.response.end();
+        await until(() => expect(realtime.getState()).toBe("disconnected"));
+      };
+      await follow("a1");
+      expect(warn).not.toHaveBeenCalled();
+
+      const changes: unknown[][] = [];
+      realtime.onStateChange((...change) => changes.push(change));
+      await follow("a2");
+      expect(changes.at(-1)).toEqual(["disconnected"]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("a job that does not exist is refused once, and nothing else changes", async () => {
     server.refuse = (request) =>
       request.url?.includes("/jobs/") ? 404 : undefined;

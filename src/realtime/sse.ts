@@ -234,6 +234,7 @@ export class SseRealtimeClient extends RealtimeConnection {
           (answeredByApi && status === 403) ||
           (usingPlatformEventSource && !opened),
         final: this.streamEnded || this.refusedForGood,
+        finished: this.streamEnded,
       });
     };
   }

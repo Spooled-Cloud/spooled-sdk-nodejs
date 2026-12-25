@@ -120,6 +120,24 @@ describe("a result the server never gets", () => {
     expect(named("job:failed")).toHaveLength(1);
   });
 
+  it.each([
+    ["the API", { code: "PAYLOAD_TOO_LARGE", message: "Too large" }],
+    ["a proxy", "<h1>Request Entity Too Large</h1>"],
+  ])("fails the job when %s finds the result too large", async (_n, body) => {
+    const job = backend.addJob({ maxRetries: 0 });
+    backend.hook = (path) =>
+      path.endsWith("/complete") ? [413, body] : undefined;
+    const { worker, named } = makeWorker(() => "x".repeat(10));
+    await worker.start();
+    await seconds(3);
+    expect(job).toMatchObject({
+      status: "deadletter",
+      error: expect.stringContaining("did not accept the job result"),
+    });
+    expect(backend.times(/complete/)).toHaveLength(1);
+    expect(named("job:failed")).toHaveLength(1);
+  });
+
   it("fails the job when the server cannot store the result", async () => {
     const job = backend.addJob({ maxRetries: 0 });
     backend.hook = (path) =>

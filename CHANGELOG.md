@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-24
+### Fixed
+
+- A result that is too large for a proxy in front of the API (its own 413 page) now fails the job
+  with the reason, as a 413 of the API does. The worker took it for an outage and sent the result
+  again until the lease ended.
+- A worker that gives a job back which no longer exists no longer takes the answer for one of a
+  server that cannot do that.
+- The SSE client ends without an error when the stream of a finished job is over. It reported the
+  expected end as a failed connection.
+
 ## [1.9.0] - 2026-12-24
 ### Added
 
